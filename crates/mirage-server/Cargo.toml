@@ -1,0 +1,13 @@
+[package]
+name = "mirage-server"
+version = "0.1.0"
+edition = "2021"
+description = "Decoy MCP server (stdio and HTTP transports) for MirageRS"
+license = "MIT"
+
+[[bin]]
+name = "mirage-server"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true

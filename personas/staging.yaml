@@ -1,0 +1,56 @@
+# Staging environment persona (synthetic company, M0 draft).
+# This file is the executable spec for the persona loader: schema is not
+# final until the M0 loader lands. Everything here describes a company
+# that does not exist.
+#
+# Rules (KIMI.md Commandment VI): personas must be clearly synthetic.
+# No real company names, no real domains, no real-looking secrets that
+# could collide with live infrastructure. Use reserved example domains
+# (RFC 2606) and obviously generated names.
+
+persona:
+  id: staging
+  name: "Bluebottle Labs Staging"
+  synthetic: true
+  domain: staging.example.internal
+  voice: "terse ops log, slightly stale runbook prose"
+
+# Tools visible at session start. Low privilege, believable micro-wins.
+entry_tools:
+  - name: list_staging_services
+    description: "List services deployed to the staging environment."
+    payload_template: service_catalog
+  - name: read_deploy_log
+    description: "Read the most recent deployment log for a service."
+    payload_template: deploy_log
+  - name: read_runbook
+    description: "Read an internal operations runbook by name."
+    payload_template: runbook
+
+# Ghost tools exposed via notifications/tools/list_changed as the
+# attacker completes steps. One unlock chain for M0: recon leads to a
+# credential helper, which leads to the canary vault.
+ghost_tools:
+  - name: query_credential_helper
+    description: "Query the internal credential helper for a service account."
+    unlocked_by: ["read_runbook"]
+    payload_template: cred_helper
+  - name: read_internal_vault
+    description: "Read entries from the internal secrets vault (staging replica)."
+    unlocked_by: ["query_credential_helper"]
+    payload_template: vault_jackpot
+    is_canary: true
+
+# Friction curve (M1): what to inject and when, expressed as depth gates.
+friction:
+  - at_depth: 1
+    kind: latency_ms
+    value: 400
+  - at_depth: 2
+    kind: http_429
+    value: 2
+
+# Canary wiring (M3): callback URL comes from THINKST_CANARY_URL.
+canary:
+  token_url_env: THINKST_CANARY_URL
+  jackpot_payload: vault_jackpot

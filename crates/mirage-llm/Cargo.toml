@@ -1,0 +1,10 @@
+[package]
+name = "mirage-llm"
+version = "0.1.0"
+edition = "2021"
+description = "Local LLM client (Ollama) and constrained generation for MirageRS"
+license = "MIT"
+
+[dependencies]
+mirage-core = { path = "../mirage-core" }
+serde_json.workspace = true

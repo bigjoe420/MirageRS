@@ -1,0 +1,44 @@
+# ---- Session journals: local only, never committed ----
+KIMI.md
+ROADMAP.md
+PROGRESS.md
+
+# ---- Secrets and local configuration ----
+.env
+.env.*
+!.env.example
+config.toml
+config.local.*
+secrets.*
+*.pem
+*.key
+
+# ---- Build output ----
+target/
+build/
+dist/
+node_modules/
+src-tauri/target/
+__pycache__/
+*.o
+*.elf
+*.bin
+*.exe
+
+# ---- Scratch and session debris ----
+scratch/
+tmp/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# ---- Local asset originals (only processed/derived assets ship) ----
+assets/originals/
+
+# ---- MirageRS: session data never ships (synthetic worlds, real telemetry) ----
+data/
+*.db
+*.db-journal
+*.db-wal
+*.jsonl

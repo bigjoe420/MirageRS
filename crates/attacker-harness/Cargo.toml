@@ -1,0 +1,13 @@
+[package]
+name = "attacker-harness"
+version = "0.1.0"
+edition = "2021"
+description = "Tier 2 dumb-attacker loop and benchmark runner for MirageRS"
+license = "MIT"
+
+[[bin]]
+name = "attacker-harness"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true

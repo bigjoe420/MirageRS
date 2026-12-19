@@ -1,0 +1,43 @@
+# MirageRS local testbed: decoy server + local inference, isolated network,
+# zero egress. This file is the Tier 2/3 environment (docs/CONCEPT.md
+# section 6).
+#
+# Status: BLOCKED. Docker (or Podman with docker-compose emulation) is
+# not installed on the build host. Nothing here has been run. Validate
+# with `docker compose config` the day Docker exists, before claiming
+# the testbed works.
+services:
+  mirage:
+    build: .
+    # Entrypoint once the server image builds; stdio transport is
+    # exercised by piping the Tier 1 script through `docker compose run`.
+    command: ["stdio"]
+    environment:
+      MIRAGE_PERSONA: /personas/staging.yaml
+      MIRAGE_DB: /data/mirage.db
+      OLLAMA_HOST: http://ollama:11434
+    volumes:
+      - ./personas:/personas:ro
+      - mirage-data:/data
+    networks:
+      - mirage-net
+    depends_on:
+      - ollama
+
+  ollama:
+    image: ollama/ollama:latest
+    # No host port published: the attacker and the decoy talk on the
+    # internal network only. Model pulls happen at first use, on the
+    # internal network, and the pulled model is cached in the volume.
+    volumes:
+      - ollama-models:/root/.ollama
+    networks:
+      - mirage-net
+
+networks:
+  mirage-net:
+    internal: true
+
+volumes:
+  mirage-data:
+  ollama-models:

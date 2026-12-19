@@ -1,0 +1,12 @@
+[package]
+name = "mirage-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Operator console and simulate mode for MirageRS"
+license = "MIT"
+
+[[bin]]
+name = "mirage-cli"
+path = "src/main.rs"
+
+[dependencies]

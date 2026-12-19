@@ -1,0 +1,23 @@
+# .github/dependabot.yml: ship at repo scaffold time (see L31)
+# Grouped updates keep dependency PRs reviewable; combined with
+# squash-only + auto-merge + auto-delete settings, every dependency PR
+# cleans up after itself.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      rust-deps:
+        patterns:
+          - "*"
