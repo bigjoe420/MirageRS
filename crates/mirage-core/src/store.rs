@@ -16,7 +16,7 @@
 use std::fmt;
 use std::path::Path;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::{canonical_bytes, Event, EventKind, SCHEMA_VERSION};
@@ -213,6 +213,22 @@ impl EventStore {
             events.push(event);
         }
         Ok(events)
+    }
+
+    /// Most recently written session id, if any. The operator TUI uses
+    /// this as its default view when no `--session` pin is given. `rowid`
+    /// is SQLite's implicit insertion counter on this plain table.
+    pub fn latest_session(&self) -> Result<Option<String>, StoreError> {
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT session_id FROM events ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        Ok(row)
     }
 
     /// Seed or replace a world fact for a persona. Facts are the single

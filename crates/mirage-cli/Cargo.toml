@@ -10,6 +10,7 @@ name = "mirage-cli"
 path = "src/main.rs"
 
 [dependencies]
+crossterm.workspace = true
 mirage-core.workspace = true
 mirage-server = { path = "../mirage-server" }
 serde_json.workspace = true

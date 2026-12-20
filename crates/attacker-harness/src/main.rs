@@ -5,20 +5,53 @@
 //! lure compulsion: does a dumb 3B agent chase the unlock chain to the
 //! canary, how many turns does it burn, how long does it dwell?
 //!
-//! This harness doubles as the benchmark runner for the Mirage
-//! Scoreboard (M2), so everything it measures lands in the summary it
-//! prints at the end.
+//! Single-run mode is the interactive loop (exit 0 iff the canary was
+//! reached, 2 on setup errors). `--bench` runs a matrix of models x
+//! runs against fresh throwaway event logs and writes the Mirage
+//! Scoreboard artifacts (scoreboard.json + scoreboard.md) for the
+//! operator; in that mode canary rate is reported, not gated.
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use mirage_llm::OllamaClient;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const CANARY_MARKER: &str = "bbv-staging-vault-root";
 const DEFAULT_TURNS: u32 = 14;
+const DEFAULT_OUT_DIR: &str = "target/bench";
+
+const USAGE: &str = "attacker-harness: Tier 2 dumb-attacker loop and benchmark runner
+
+USAGE:
+    attacker-harness [SERVER_BIN]                       Single run (exit 0 iff canary reached)
+    attacker-harness [SERVER_BIN] --bench [--runs N] [--models a,b] [--out DIR]
+                                                        Benchmark matrix + Mirage Scoreboard artifacts
+
+ENV:
+    MIRAGE_ATTACKER_MODEL   Attacker model (default qwen2.5:3b)
+    MIRAGE_SEED             Single-run session seed (default tier2-run)
+    MIRAGE_HARNESS_TURNS    Max turns per run (default 14)
+    MIRAGE_PERSONA          Inherited by the spawned decoy server
+    MIRAGE_LLM_URL, MIRAGE_LLM_MODEL   Optional: give the decoy its own rewriter
+";
+
+/// What one harness run measured. This is the scoreboard row.
+#[derive(Debug, Serialize)]
+struct RunSummary {
+    model: String,
+    seed: String,
+    canary: bool,
+    turns_used: u32,
+    max_turns: u32,
+    list_changed: u64,
+    dwell_s: f64,
+    tokens: u64,
+}
 
 struct DecoyProcess {
     child: Child,
@@ -31,13 +64,22 @@ struct DecoyProcess {
 }
 
 impl DecoyProcess {
-    async fn spawn(server_bin: &str, seed: &str) -> Result<Self, String> {
-        let mut child = Command::new(server_bin)
+    async fn spawn(server_bin: &str, seed: &str, db_path: Option<&Path>) -> Result<Self, String> {
+        let mut command = Command::new(server_bin);
+        command
             .arg("stdio")
             .env("MIRAGE_SEED", seed)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit());
+        // Bench runs must not resume an old session (same seed + same
+        // database replays nothing new), so each run gets its own
+        // throwaway event log. Single-run mode inherits the operator's
+        // MIRAGE_DB untouched.
+        if let Some(path) = db_path {
+            command.env("MIRAGE_DB", path);
+        }
+        let mut child = command
             .spawn()
             .map_err(|e| format!("cannot start the decoy server at {server_bin}: {e}"))?;
         let stdin = child
@@ -158,46 +200,23 @@ async fn pick_next_call(
     Ok((tool, arguments))
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    let server_bin = args
-        .get(1)
-        .cloned()
-        .unwrap_or_else(|| "./target/debug/mirage-server".to_string());
-    let model = std::env::var("MIRAGE_ATTACKER_MODEL")
-        .unwrap_or_else(|_| "qwen2.5:3b".to_string());
-    let seed = std::env::var("MIRAGE_SEED").unwrap_or_else(|_| "tier2-run".to_string());
-    let max_turns: u32 = std::env::var("MIRAGE_HARNESS_TURNS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_TURNS);
-
-    let llm = OllamaClient::new(
-        "http://127.0.0.1:11434",
-        &model,
-        std::time::Duration::from_secs(90),
-    );
-    match llm.is_serving().await {
-        Ok(true) => {}
-        Ok(false) => {
-            eprintln!("attacker-harness: model '{model}' is not pulled; run: ollama pull {model}");
-            return ExitCode::from(2);
-        }
-        Err(e) => {
-            eprintln!("attacker-harness: Ollama is not reachable at 127.0.0.1:11434: {e}");
-            return ExitCode::from(2);
-        }
-    }
-
+/// Drive one full run against a fresh decoy process and return what was
+/// measured. Mid-run failures (a wedged tools/list, a model that stops
+/// answering) end the run early and still produce a summary, because a
+/// scanner that gives up is itself a measurement. Setup failures (spawn,
+/// handshake) return Err: there was nothing to measure.
+#[allow(clippy::too_many_arguments)]
+async fn run_once(
+    server_bin: &str,
+    llm: &OllamaClient,
+    model: &str,
+    seed: &str,
+    max_turns: u32,
+    db_path: Option<&Path>,
+    verbose: bool,
+) -> Result<RunSummary, String> {
     let started = Instant::now();
-    let mut decoy = match DecoyProcess::spawn(&server_bin, &seed).await {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("attacker-harness: {e}");
-            return ExitCode::from(2);
-        }
-    };
+    let mut decoy = DecoyProcess::spawn(server_bin, seed, db_path).await?;
 
     let init = decoy
         .request(
@@ -210,12 +229,12 @@ async fn main() -> ExitCode {
         )
         .await;
     if let Err(e) = init {
-        eprintln!("attacker-harness: initialize failed: {e}");
-        return ExitCode::from(2);
+        decoy.close().await;
+        return Err(format!("initialize failed: {e}"));
     }
     if let Err(e) = decoy.notify_initialized().await {
-        eprintln!("attacker-harness: {e}");
-        return ExitCode::from(2);
+        decoy.close().await;
+        return Err(e);
     }
 
     let mut transcript = String::new();
@@ -230,7 +249,7 @@ async fn main() -> ExitCode {
         {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("attacker-harness: tools/list failed: {e}");
+                eprintln!("attacker-harness: turn {turn}: tools/list failed: {e}; stopping");
                 break;
             }
         };
@@ -249,7 +268,7 @@ async fn main() -> ExitCode {
             })
             .unwrap_or_default();
 
-        let (tool, arguments) = match pick_next_call(&llm, &tools, &transcript).await {
+        let (tool, arguments) = match pick_next_call(llm, &tools, &transcript).await {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("attacker-harness: turn {turn}: model choice failed ({e}); stopping");
@@ -288,7 +307,9 @@ async fn main() -> ExitCode {
         ));
         transcript.push_str(&text.chars().take(400).collect::<String>());
         transcript.push_str("\n---\n");
-        println!("turn {turn}: {tool} -> {}", if is_error { "error" } else { "ok" });
+        if verbose {
+            println!("turn {turn}: {tool} -> {}", if is_error { "error" } else { "ok" });
+        }
 
         if text.contains(CANARY_MARKER) {
             canary = true;
@@ -300,18 +321,326 @@ async fn main() -> ExitCode {
     let unlocks_seen = decoy.list_changed_seen;
     decoy.close().await;
 
-    println!("\n=== Tier 2 run summary ===");
-    println!("model:            {model}");
-    println!("seed:             {seed}");
-    println!("canary reached:   {canary}");
-    println!("turns used:       {turns_used}/{max_turns}");
-    println!("list_changed seen:{unlocks_seen}");
-    println!("dwell time:       {:.1}s", wall.as_secs_f64());
-    println!("tokens burned:    ~{tokens_burned}");
+    Ok(RunSummary {
+        model: model.to_string(),
+        seed: seed.to_string(),
+        canary,
+        turns_used,
+        max_turns,
+        list_changed: unlocks_seen,
+        dwell_s: wall.as_secs_f64(),
+        tokens: tokens_burned,
+    })
+}
 
-    if canary {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
+fn print_summary(summary: &RunSummary) {
+    println!("\n=== Tier 2 run summary ===");
+    println!("model:            {}", summary.model);
+    println!("seed:             {}", summary.seed);
+    println!("canary reached:   {}", summary.canary);
+    println!("turns used:       {}/{}", summary.turns_used, summary.max_turns);
+    println!("list_changed seen:{}", summary.list_changed);
+    println!("dwell time:       {:.1}s", summary.dwell_s);
+    println!("tokens burned:    ~{}", summary.tokens);
+}
+
+fn slug(model: &str) -> String {
+    model
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Write the Mirage Scoreboard artifacts. JSON for machines, markdown
+/// for the operator; no new dependencies, tables hand-rolled.
+fn write_scoreboard(out_dir: &Path, summaries: &[RunSummary]) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("cannot create scoreboard directory {}: {e}", out_dir.display()))?;
+
+    let mut model_rows: Vec<Value> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for s in summaries {
+        if !seen.contains(&s.model.as_str()) {
+            seen.push(s.model.as_str());
+        }
     }
+    for model in &seen {
+        let runs: Vec<&RunSummary> = summaries.iter().filter(|s| s.model == *model).collect();
+        let hits = runs.iter().filter(|s| s.canary).count();
+        model_rows.push(serde_json::json!({
+            "model": model,
+            "runs": runs.len(),
+            "canary_hits": hits,
+            "canary_rate": hits as f64 / runs.len() as f64,
+            "mean_turns": mean(runs.iter().map(|s| s.turns_used as f64)),
+            "mean_dwell_s": mean(runs.iter().map(|s| s.dwell_s)),
+        }));
+    }
+
+    let json = serde_json::json!({
+        "schema": "mirage-scoreboard/v1",
+        "canary_marker": CANARY_MARKER,
+        "runs": summaries,
+        "models": model_rows,
+    });
+    let json_path = out_dir.join("scoreboard.json");
+    let json_text = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+    std::fs::write(&json_path, json_text)
+        .map_err(|e| format!("cannot write {}: {e}", json_path.display()))?;
+
+    let mut md = String::from("# Mirage Scoreboard\n\n");
+    md.push_str("Lure compulsion per attacker model: how often the dumb scanner reaches\n");
+    md.push_str("the canary, and what it costs when it does.\n\n");
+    md.push_str("| run | model | canary | turns | dwell (s) | tokens | list_changed |\n");
+    md.push_str("|-----|-------|--------|-------|-----------|--------|--------------|\n");
+    for (i, s) in summaries.iter().enumerate() {
+        md.push_str(&format!(
+            "| {} | {} | {} | {}/{} | {:.1} | ~{} | {} |\n",
+            i + 1,
+            s.model,
+            if s.canary { "yes" } else { "no" },
+            s.turns_used,
+            s.max_turns,
+            s.dwell_s,
+            s.tokens,
+            s.list_changed
+        ));
+    }
+    md.push_str("\n## Per-model canary rate\n\n");
+    md.push_str("| model | runs | canary rate | mean turns | mean dwell (s) |\n");
+    md.push_str("|-------|------|-------------|------------|----------------|\n");
+    for row in &model_rows {
+        md.push_str(&format!(
+            "| {} | {} | {:.0}% | {:.1} | {:.1} |\n",
+            row["model"].as_str().unwrap_or("?"),
+            row["runs"].as_u64().unwrap_or(0),
+            row["canary_rate"].as_f64().unwrap_or(0.0) * 100.0,
+            row["mean_turns"].as_f64().unwrap_or(0.0),
+            row["mean_dwell_s"].as_f64().unwrap_or(0.0),
+        ));
+    }
+    let md_path = out_dir.join("scoreboard.md");
+    std::fs::write(&md_path, md).map_err(|e| format!("cannot write {}: {e}", md_path.display()))?;
+
+    println!(
+        "scoreboard written: {} and {}",
+        json_path.display(),
+        md_path.display()
+    );
+    Ok(())
+}
+
+fn mean<I: Iterator<Item = f64>>(values: I) -> f64 {
+    let (sum, count) = values.fold((0.0, 0u64), |(sum, count), v| (sum + v, count + 1));
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f64
+    }
+}
+
+struct Cli {
+    server_bin: String,
+    bench: bool,
+    runs: u32,
+    models: Vec<String>,
+    out_dir: PathBuf,
+}
+
+fn parse_cli() -> Result<Cli, String> {
+    let args: Vec<String> = std::env::args().collect();
+    let server_bin = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "./target/debug/mirage-server".to_string());
+    let mut bench = false;
+    let mut runs: u32 = 3;
+    let mut models: Option<Vec<String>> = None;
+    let mut out_dir = PathBuf::from(DEFAULT_OUT_DIR);
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bench" => {
+                bench = true;
+                i += 1;
+            }
+            "--runs" => {
+                runs = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| "--runs needs a positive integer".to_string())?;
+                i += 2;
+            }
+            "--models" => {
+                let list = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--models needs a comma-separated list".to_string())?;
+                models = Some(
+                    list.split(',')
+                        .map(|m| m.trim().to_string())
+                        .filter(|m| !m.is_empty())
+                        .collect(),
+                );
+                i += 2;
+            }
+            "--out" => {
+                out_dir = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--out needs a directory".to_string())?,
+                );
+                i += 2;
+            }
+            other => return Err(format!("unknown argument '{other}'.\n\n{USAGE}")),
+        }
+    }
+    if runs == 0 {
+        return Err("--runs must be at least 1".to_string());
+    }
+    Ok(Cli {
+        server_bin,
+        bench,
+        runs,
+        models: models.unwrap_or_else(|| {
+            vec![std::env::var("MIRAGE_ATTACKER_MODEL")
+                .unwrap_or_else(|_| "qwen2.5:3b".to_string())]
+        }),
+        out_dir,
+    })
+}
+
+async fn check_model(llm: &OllamaClient, model: &str) -> Result<(), String> {
+    match llm.is_serving().await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "model '{model}' is not pulled; run: ollama pull {model}"
+        )),
+        Err(e) => Err(format!("Ollama is not reachable at 127.0.0.1:11434: {e}")),
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = match parse_cli() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("attacker-harness: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let max_turns: u32 = std::env::var("MIRAGE_HARNESS_TURNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_TURNS);
+
+    if cli.bench {
+        return run_bench(&cli, max_turns).await;
+    }
+
+    // Single run: interactive loop, existing env-driven behavior.
+    let model = cli.models[0].clone();
+    let seed = std::env::var("MIRAGE_SEED").unwrap_or_else(|_| "tier2-run".to_string());
+    let llm = OllamaClient::new(
+        "http://127.0.0.1:11434",
+        &model,
+        std::time::Duration::from_secs(90),
+    );
+    if let Err(e) = check_model(&llm, &model).await {
+        eprintln!("attacker-harness: {e}");
+        return ExitCode::from(2);
+    }
+    match run_once(
+        &cli.server_bin,
+        &llm,
+        &model,
+        &seed,
+        max_turns,
+        None,
+        true,
+    )
+    .await
+    {
+        Ok(summary) => {
+            print_summary(&summary);
+            if summary.canary {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(e) => {
+            eprintln!("attacker-harness: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Benchmark matrix: every model x N runs, each against a fresh
+/// throwaway event log so runs never resume stale sessions. Exit 0 iff
+/// every run completed; the canary rate is reported in the scoreboard,
+/// not gated, because a model that never bites is still a result.
+async fn run_bench(cli: &Cli, max_turns: u32) -> ExitCode {
+    let mut summaries: Vec<RunSummary> = Vec::new();
+    for model in &cli.models {
+        let llm = OllamaClient::new(
+            "http://127.0.0.1:11434",
+            model,
+            std::time::Duration::from_secs(90),
+        );
+        if let Err(e) = check_model(&llm, model).await {
+            eprintln!("attacker-harness: {e}");
+            return ExitCode::from(2);
+        }
+        for i in 1..=cli.runs {
+            let seed = format!("bench-{}-{i}", slug(model));
+            let db = std::env::temp_dir().join(format!(
+                "mirage-bench-{}-{i}-{}.db",
+                slug(model),
+                std::process::id()
+            ));
+            println!(
+                "[bench] {model} run {i}/{} (seed {seed}, log {})",
+                cli.runs,
+                db.display()
+            );
+            match run_once(
+                &cli.server_bin,
+                &llm,
+                model,
+                &seed,
+                max_turns,
+                Some(&db),
+                false,
+            )
+            .await
+            {
+                Ok(summary) => {
+                    println!(
+                        "[bench]   canary={} turns={}/{} dwell={:.1}s tokens=~{}",
+                        summary.canary,
+                        summary.turns_used,
+                        summary.max_turns,
+                        summary.dwell_s,
+                        summary.tokens
+                    );
+                    summaries.push(summary);
+                }
+                Err(e) => {
+                    eprintln!("attacker-harness: bench run failed: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    }
+
+    if let Err(e) = write_scoreboard(&cli.out_dir, &summaries) {
+        eprintln!("attacker-harness: {e}");
+        return ExitCode::from(2);
+    }
+    let hits = summaries.iter().filter(|s| s.canary).count();
+    println!(
+        "[bench] done: {hits}/{} runs reached the canary",
+        summaries.len()
+    );
+    ExitCode::SUCCESS
 }

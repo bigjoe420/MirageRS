@@ -20,7 +20,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use mirage_core::facts::lint_rewrite;
+use mirage_core::facts::{leaked_tokens, lint_rewrite, strip_meta_commentary};
 use mirage_core::persona::PersonaFile;
 use mirage_core::rng::{SeedRng, seed_from_str};
 use mirage_core::store::EventStore;
@@ -404,8 +404,9 @@ impl Session {
     /// then `{{slot}}` substitution from call arguments. Anti-fingerprinting
     /// rule 9: multiple variants per template from day one. With an LLM
     /// configured, the filled text is paraphrased once and admitted only
-    /// if the coherence linter confirms every load-bearing token survived;
-    /// otherwise the seeded text ships.
+    /// if the coherence linter confirms every load-bearing token survived,
+    /// no meta-commentary and no world-furniture leaks remain; otherwise
+    /// the seeded text ships.
     async fn render_payload(
         &mut self,
         tool: &mirage_core::persona::PersonaTool,
@@ -458,7 +459,16 @@ impl Session {
             };
             problems = lint_rewrite(&seeded, &rewritten, &facts, &arg_values);
             if problems.is_empty() {
-                return rewritten;
+                // Small models sometimes parrot the regeneration note into
+                // the rewrite (meta-commentary), or import world furniture
+                // the seed never contained (a token leak). Neither may
+                // ship; an empty or leaking rewrite falls through to the
+                // next attempt and finally the seeded text.
+                let shipped = strip_meta_commentary(&rewritten);
+                let leaks = leaked_tokens(&shipped, &seeded, &facts, &arg_values);
+                if !shipped.trim().is_empty() && leaks.is_empty() {
+                    return shipped;
+                }
             }
         }
         seeded

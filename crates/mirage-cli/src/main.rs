@@ -2,7 +2,8 @@
 //! 2A rule 3): it drives the real session engine through the canned
 //! Tier 1 descent against an in-memory event store, then renders what
 //! happened from the recorded events. Deterministic, no Ollama, no
-//! Docker, no keys. The live TUI lands in M1.
+//! Docker, no keys. `--tail` is the live view against a running
+//! server's event log.
 
 use std::process::ExitCode;
 
@@ -11,11 +12,14 @@ use mirage_core::store::EventStore;
 use mirage_core::EventKind;
 use mirage_server::session::Session;
 
+mod tail;
+
 const USAGE: &str = "mirage-cli: MirageRS operator console
 
 USAGE:
-    mirage-cli --simulate    Replay a canned attacker descent (no Ollama, no Docker, no keys)
-    mirage-cli --help        Show this text
+    mirage-cli --simulate            Replay a canned attacker descent (no Ollama, no Docker, no keys)
+    mirage-cli --tail [--session ID] Live view of a session in the shared event log (MIRAGE_DB)
+    mirage-cli --help                Show this text
 ";
 
 /// The staging persona compiled in, so --simulate works from any
@@ -51,6 +55,18 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--simulate") => runtime.block_on(run_simulate()),
+        Some("--tail") => {
+            // Deliberately not inside runtime.block_on: the tail loop is
+            // blocking keyboard polling plus on-disk SQLite reads.
+            let session_pin = parse_session_pin();
+            match tail::run_tail(&tail::resolve_db_path(), session_pin.as_deref()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mirage-cli --tail: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Some(other) => {
             eprintln!("mirage-cli: unknown argument '{other}'.\n\n{USAGE}");
             ExitCode::from(2)
@@ -62,8 +78,28 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run_simulate() -> ExitCode {
-    let persona = match PersonaFile::load_yaml(SIM_PERSONA)
+/// `--tail --session <id>`: the pin is optional; without it the tail
+/// follows the most recent session in the log.
+fn parse_session_pin() -> Option<String> {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let mut pin = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--session" => {
+                pin = args.get(i + 1).cloned();
+                i += 2;
+            }
+            other => {
+                eprintln!("mirage-cli --tail: ignoring unknown argument '{other}'");
+                i += 1;
+            }
+        }
+    }
+    pin
+}
+
+async fn run_simulate() -> ExitCode {    let persona = match PersonaFile::load_yaml(SIM_PERSONA)
         .map_err(|e| e.to_string())
         .and_then(|p| p.validate().map(|()| p).map_err(|e| e.to_string()))
     {

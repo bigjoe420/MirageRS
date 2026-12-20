@@ -23,6 +23,11 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 # endpoint the operator configures (default 127.0.0.1:11434); no other
 # network surface. Transitive weight noted: hyper/tokio/rustls stack.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Security pass (KIMI.md IV), 2026-12-20: crossterm is pure Rust with no
+# network surface at all; it talks to the local terminal only (ANSI
+# sequences on Unix, console API on Windows). Used solely by the
+# operator-facing mirage-cli --tail view.
+crossterm = { version = "0.29" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "sync", "time", "process"] }
 
 mirage-core = { path = "crates/mirage-core" }
