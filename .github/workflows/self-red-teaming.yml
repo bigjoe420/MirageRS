@@ -1,0 +1,78 @@
+# Self-red-teaming CI (docs/CONCEPT.md section 6, Tier 4): every push and
+# pull request runs the full test suite and then pits a real local model
+# against the decoy. The test suite is an AI trying to escape; a failure
+# means the deception got weaker or the engine regressed.
+#
+# Gate policy (recorded in PROGRESS.md section 4):
+#   - gate job: workspace tests and the zero-warning clippy bar.
+#   - red-team job: qwen2.5:3b runs the dumb-scanner bench, 3 runs
+#     against fresh throwaway event logs. The run fails if any harness
+#     run errors out, if the canary rate drops below the M1 exit-check
+#     floor (3 of 5, generalized to a 0.6 rate), or if mean dwell exceeds
+#     the CI CPU allowance of 480 s per run. The canonical host ceiling
+#     (50.7 s) lives in PROGRESS.md, not here: CI runners share vCPUs.
+
+name: mirage integrity
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirage-integrity-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: build, test, clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run the workspace test suite
+        run: cargo test --workspace
+      - name: Enforce the zero-warning clippy bar
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  red-team:
+    name: attacker bench vs the decoy (qwen2.5:3b)
+    runs-on: ubuntu-latest
+    needs: gate
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install and start Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sudo sh
+          nohup ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -s http://127.0.0.1:11434/api/tags > /dev/null 2>&1; then
+              echo "ollama is serving"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "ollama did not start; last log lines:" >&2
+          tail -20 /tmp/ollama.log >&2
+          exit 1
+      - name: Pull the attacker and paraphraser model
+        run: ollama pull qwen2.5:3b
+      - name: Build the workspace
+        run: cargo build --workspace
+      - name: Run the red-team bench
+        env:
+          MIRAGE_PERSONA: personas/staging.yaml
+          MIRAGE_LLM_URL: http://127.0.0.1:11434
+          MIRAGE_LLM_MODEL: qwen2.5:3b
+          MIRAGE_HARNESS_TURNS: "10"
+        run: |
+          ./target/debug/attacker-harness ./target/debug/mirage-server \
+            --bench --runs 3 --models qwen2.5:3b --out target/bench
+      - name: Scoreboard gate
+        run: python3 .github/ci/scoreboard_gate.py target/bench/scoreboard.json

@@ -1,5 +1,7 @@
 # MirageRS
 
+[![mirage integrity](https://github.com/bigjoe420/MirageRS/actions/workflows/self-red-teaming.yml/badge.svg)](https://github.com/bigjoe420/MirageRS/actions/workflows/self-red-teaming.yml)
+
 A progressive deception engine for MCP and agentic infrastructure, written in Rust.
 
 Autonomous AI attack frameworks now discover and abuse services through the
@@ -11,15 +13,22 @@ hold the attacker, measure the hold, and learn who sent it.
 
 ## Current status
 
-Milestone M0 (foundation) is code-complete. The decoy server speaks MCP
-over stdio: it serves the staging persona, unlocks ghost tools down a
-skill chain as the attacker calls them, returns the canary payload as an
-ordinary result, and records every event to an append-only SQLite log
-with per-session sequence numbers and checksums. A scripted client
-(`tools/tier1-smoke.sh`) drives the full descent and passes. Sessions
-replayed with the same seed produce byte-identical transcripts.
+Milestone M1 is code-complete: the decoy server speaks MCP over stdio,
+serves the staging persona, unlocks ghost tools down a skill chain, and
+records every event to an append-only SQLite log with per-session
+sequence numbers and checksums. On top of that: a local-LLM paraphrase
+path (opt-in via `MIRAGE_LLM_URL` + `MIRAGE_LLM_MODEL`) gated by a
+coherence linter and a world-furniture leak gate, a friction engine with
+jittered latency, dwell metrics per session, a live operator view
+(`mirage-cli --tail`), and a Tier 2 dumb-attacker bench that writes
+Mirage Scoreboard artifacts. Tier 3 runs the reference MCP client SDK
+against the decoy in isolated containers. Every push and pull request
+runs the test suite and then a real model attacking the decoy; the
+mirage integrity badge above reflects that run.
 
-Still an honest stub: the Tier 2 attacker harness (M1).
+Still an honest stub: the HTTP transport (`mirage-server http` exits
+with a plain message), so 429-class friction is recorded but not yet
+expressed on the wire.
 The design contract lives in [docs/CONCEPT.md](docs/CONCEPT.md). Nothing
 in this repository attacks back: MirageRS is strictly passive deception
 inside your own boundary.
@@ -38,6 +47,16 @@ bash tools/tier1-smoke.sh ./target/debug/mirage-server
 
 # No-setup demo: the same descent, rendered from the event log.
 ./target/debug/mirage-cli --simulate
+
+# Live operator view of a session in the shared event log (q quits).
+MIRAGE_DB=/path/to/mirage.db ./target/debug/mirage-cli --tail
+
+# Tier 2 red team: a local model attacks the decoy; scoreboard lands
+# in target/bench/. Needs Ollama serving qwen2.5:3b (or set
+# MIRAGE_ATTACKER_MODEL) plus MIRAGE_LLM_URL/MIRAGE_LLM_MODEL if the
+# decoy should paraphrase payloads.
+./target/debug/attacker-harness ./target/debug/mirage-server \
+    --bench --runs 3 --models qwen2.5:3b --out target/bench
 ```
 
 Useful environment overrides (see `.env.example` for the full list):
