@@ -225,6 +225,14 @@ pub fn render_view(session_id: &str, events: &[Event], elapsed: Duration) -> Vec
             EventKind::SessionEnd => {
                 ended = true;
             }
+            EventKind::SamplingProbed => {
+                let outcome = payload_str(&event.payload, "outcome", "unknown");
+                let model = event.payload.get("model").and_then(serde_json::Value::as_str);
+                body.push(match model {
+                    Some(m) => format!("    sampling probe: answered by {m} ({outcome})"),
+                    None => format!("    sampling probe: {outcome}"),
+                });
+            }
             EventKind::ToolListed | EventKind::Friction => {}
         }
     }

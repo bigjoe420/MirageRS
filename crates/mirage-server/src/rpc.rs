@@ -27,10 +27,22 @@ impl Request {
 }
 
 /// JSON-RPC 2.0 error object (MCP spec 2025-06-18, appendix on transport).
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+}
+
+/// A JSON-RPC 2.0 response arriving from the client. Only server-
+/// initiated requests (the attribution sampling probe) produce these
+/// on this transport; request frames always carry a method.
+#[derive(Debug, Deserialize)]
+pub struct ClientResponse {
+    pub id: Value,
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub error: Option<RpcError>,
 }
 
 /// A JSON-RPC 2.0 response.

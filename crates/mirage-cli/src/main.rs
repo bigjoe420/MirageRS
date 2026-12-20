@@ -218,6 +218,14 @@ async fn run_simulate() -> ExitCode {    let persona = match PersonaFile::load_y
                 println!("depth at first unlock: {}", depth.unwrap_or(0));
             }
             EventKind::Friction => {}
+            EventKind::SamplingProbed => {
+                let outcome = event
+                    .payload
+                    .get("outcome")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                println!("  -> sampling probe: {outcome}");
+            }
         }
     }
 

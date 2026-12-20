@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod attribution;
 pub mod facts;
 pub mod persona;
 pub mod rng;
@@ -61,6 +62,10 @@ pub enum EventKind {
     Friction,
     /// The attacker exfiltrated a canary payload.
     CanaryTripped,
+    /// Outcome of the attribution sampling probe: whether the client
+    /// answered the decoy's sampling/createMessage request and, when it
+    /// did, which model spoke. Recorded at most once per session.
+    SamplingProbed,
     /// Session closed; payload carries the dwell summary.
     SessionEnd,
 }
