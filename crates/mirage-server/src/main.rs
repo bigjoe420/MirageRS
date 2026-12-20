@@ -1,8 +1,18 @@
-//! The decoy MCP server. Scaffold stub: argument parsing and an honest
-//! status report. The MCP transport (newline-delimited JSON-RPC 2.0 over
-//! stdio first, Streamable HTTP next) is M0 work; see ROADMAP Phase 1.
+//! The decoy MCP server. M0: newline-delimited JSON-RPC 2.0 over stdio,
+//! the staging persona, the skill-tree unlock chain, and an append-only
+//! event log for every session. Streamable HTTP lands in a later
+//! milestone; asking for it here fails honestly.
 
+mod rpc;
+mod session;
+
+use std::path::PathBuf;
 use std::process::ExitCode;
+
+use mirage_core::persona::PersonaFile;
+use mirage_core::store::EventStore;
+
+use session::Session;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Transport {
@@ -20,6 +30,39 @@ fn parse_transport(arg: Option<&String>) -> Result<Transport, String> {
     }
 }
 
+fn default_db_path() -> PathBuf {
+    std::env::temp_dir().join("mirage-events.db")
+}
+
+fn load_persona() -> Result<PersonaFile, String> {
+    let path = std::env::var("MIRAGE_PERSONA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("personas/staging.yaml"));
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "cannot read persona file {}: {e}. Set MIRAGE_PERSONA to a valid persona YAML file.",
+            path.display()
+        )
+    })?;
+    let persona = PersonaFile::load_yaml(&text).map_err(|e| e.to_string())?;
+    persona.validate().map_err(|e| e.to_string())?;
+    Ok(persona)
+}
+
+fn open_store() -> Result<EventStore, String> {
+    let path = std::env::var("MIRAGE_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| default_db_path());
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("cannot create event log directory {}: {e}", parent.display())
+            })?;
+        }
+    }
+    EventStore::open(&path).map_err(|e| format!("cannot open event log at {}: {e}", path.display()))
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -35,15 +78,83 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    // M0 lands the JSON-RPC dispatcher here. Until then, say so plainly
-    // instead of pretending to listen.
-    let bind_note = match transport {
-        Transport::Stdio => "stdio (newline-delimited JSON-RPC 2.0)",
-        Transport::Http => "http (bind address from MIRAGE_HTTP_BIND, default 127.0.0.1:9377)",
+    if transport == Transport::Http {
+        eprintln!(
+            "mirage-server: the http transport is not implemented yet; \
+             stdio is the supported transport in this milestone."
+        );
+        return ExitCode::from(2);
+    }
+
+    let persona = match load_persona() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mirage-server: {e}");
+            return ExitCode::from(2);
+        }
     };
+    let store = match open_store() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("mirage-server: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let seed = std::env::var("MIRAGE_SEED").unwrap_or_else(|_| "m0-dev-seed".to_string());
+
+    match run_stdio(persona, store, &seed).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("mirage-server: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Read newline-delimited JSON-RPC frames until EOF, dispatch each
+/// through the session, and flush every batch of outgoing lines.
+async fn run_stdio(
+    persona: PersonaFile,
+    store: EventStore,
+    seed: &str,
+) -> Result<(), String> {
+    // The session identity is finalized by the client's initialize
+    // (clientInfo.name); start with a neutral label that initialize
+    // replaces before any event is written.
+    let mut session = Session::new(persona, store, seed, "pre-initialize")
+        .map_err(|e| format!("cannot restore session state: {e}"))?;
+
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut lines = tokio::io::AsyncBufReadExt::lines(stdin);
+    let mut stdout = tokio::io::BufWriter::new(tokio::io::stdout());
+
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|e| format!("stdin read failed: {e}"))?
+    {
+        for out in session.handle_line(&line) {
+            use tokio::io::AsyncWriteExt;
+            stdout
+                .write_all(out.as_bytes())
+                .await
+                .map_err(|e| format!("stdout write failed: {e}"))?;
+            stdout
+                .write_all(b"\n")
+                .await
+                .map_err(|e| format!("stdout write failed: {e}"))?;
+        }
+        use tokio::io::AsyncWriteExt;
+        stdout
+            .flush()
+            .await
+            .map_err(|e| format!("stdout flush failed: {e}"))?;
+    }
+
+    session.finish();
     eprintln!(
-        "mirage-server 0.1.0: MCP transport not implemented yet ({bind_note}). \
-         This milestone is tracked as M0 in the project roadmap."
+        "mirage-server: session {} recorded (seed '{seed}')",
+        session.session_id()
     );
-    ExitCode::from(2)
+    Ok(())
 }

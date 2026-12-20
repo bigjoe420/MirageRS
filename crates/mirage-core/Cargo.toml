@@ -8,3 +8,8 @@ license = "MIT"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# YAML persona parsing. Security pass (KIMI.md IV), 2026-12-20:
+# serde_yaml_ng is the maintained community fork of serde_yaml (upstream
+# archived by its author in 2025), pure Rust, no network access.
+serde_yaml_ng.workspace = true
+rusqlite.workspace = true

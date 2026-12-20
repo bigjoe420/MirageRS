@@ -14,6 +14,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod persona;
+pub mod rng;
+pub mod store;
+
 /// Bumped on any breaking change to the event schema. Old records must
 /// keep parsing: additive changes only, with serde defaults.
 pub const SCHEMA_VERSION: u32 = 1;

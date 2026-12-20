@@ -13,4 +13,11 @@ members = [
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
+# Security pass (KIMI.md IV), 2026-12-20: rusqlite with bundled SQLite. No
+# network access added; the bundled C source is the well-audited SQLite
+# amalgamation, so no supply-chain surface beyond the crate itself.
+rusqlite = { version = "0.44", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "sync"] }
+
+mirage-core = { path = "crates/mirage-core" }
