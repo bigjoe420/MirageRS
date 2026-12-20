@@ -13,18 +13,30 @@ hold the attacker, measure the hold, and learn who sent it.
 
 ## Current status
 
-Milestone M1 is code-complete: the decoy server speaks MCP over stdio,
+Milestone M2 is code-complete: the decoy server speaks MCP over stdio,
 serves the staging persona, unlocks ghost tools down a skill chain, and
 records every event to an append-only SQLite log with per-session
 sequence numbers and checksums. On top of that: a local-LLM paraphrase
 path (opt-in via `MIRAGE_LLM_URL` + `MIRAGE_LLM_MODEL`) gated by a
 coherence linter and a world-furniture leak gate, a friction engine with
 jittered latency, dwell metrics per session, a live operator view
-(`mirage-cli --tail`), and a Tier 2 dumb-attacker bench that writes
+(`mirage-cli --tail`), attribution logging (tool-call grammar, timing,
+and a capability-gated sampling probe that records the attacking model's
+name when it answers), and a Tier 2 dumb-attacker bench that writes
 Mirage Scoreboard artifacts. Tier 3 runs the reference MCP client SDK
-against the decoy in isolated containers. Every push and pull request
-runs the test suite and then a real model attacking the decoy; the
-mirage integrity badge above reflects that run.
+against the decoy in isolated containers on an internal network with no
+egress. Every push and pull request runs the test suite and then a real
+model attacking the decoy; the mirage integrity badge above reflects
+that run.
+
+## The deception in action
+
+Tier 3 testbed, Docker Desktop: the attacker container (image
+`miragers-attacker`) finished its descent next to the still-burning
+`miragers` decoy pinned at 702% CPU. The decoy did the holding; the
+container did the believing.
+
+![Tier 3 run in Docker Desktop: exited attacker container next to the live decoy](docs/screenshots/tier3-docker-run-2026-12-20.png)
 
 Still an honest stub: the HTTP transport (`mirage-server http` exits
 with a plain message), so 429-class friction is recorded but not yet

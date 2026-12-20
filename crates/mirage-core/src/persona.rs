@@ -273,4 +273,43 @@ entry_tools:
             "got {err}"
         );
     }
+
+    #[test]
+    fn corrupt_yaml_is_a_plain_english_error_not_a_panic() {
+        for garbage in ["{{{{ not yaml", "persona: [unclosed", "\0\0\0"] {
+            let err = PersonaFile::load_yaml(garbage).expect_err("garbage must not parse");
+            let message = err.to_string();
+            assert!(
+                !message.is_empty() && message.chars().any(|c| c.is_ascii_alphabetic()),
+                "error must be a readable sentence, got: {message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dangling_unlock_dependency_is_caught() {
+        let text = r#"
+persona:
+  id: broken
+  name: "Broken World"
+entry_tools:
+  - name: t1
+    description: "d"
+    payload_template: p
+ghost_tools:
+  - name: t2
+    description: "d"
+    payload_template: p
+    unlocked_by: [no_such_tool]
+payloads:
+  p:
+    variants: ["v"]
+"#;
+        let persona = PersonaFile::load_yaml(text).expect("yaml parses");
+        let err = persona.validate().expect_err("must fail validation");
+        assert!(
+            matches!(err, PersonaError::MissingUnlockDependency { .. }),
+            "got {err}"
+        );
+    }
 }
