@@ -1,14 +1,19 @@
-//! Local LLM integration. Scaffold stub: the Ollama client and the
-//! constrained slot-filling pipeline land in M1. The design contract
-//! (docs/CONCEPT.md section 5): the model is a slot-filler, never the
-//! author of the world; generated text is linted against the fact store
-//! before it reaches an attacker.
+//! Local LLM integration (docs/CONCEPT.md section 5): the model is a
+//! slot-filler, never the author of the world. The Ollama client talks
+//! JSON-mode constrained generation to the configured endpoint
+//! (default 127.0.0.1:11434), and every result is handed to the
+//! coherence linter before it can reach an attacker.
+//!
+//! Failure philosophy: a local model that is unreachable, slow, or
+//! rambling must degrade the mirage, never break it. Callers get a
+//! plain-English `LlmError` and are expected to fall back to seeded
+//! template variants.
 
 use serde_json::Value;
 
 /// A generation request: persona voice instructions plus the concrete
 /// slots the model may fill. Anything outside the slots is the linter's
-/// job to reject once coherence checking lands in M1.
+/// job to reject.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerationRequest {
     /// Persona voice text, e.g. terse ops-log style.
@@ -19,17 +24,267 @@ pub struct GenerationRequest {
     pub facts: Vec<mirage_core::Fact>,
 }
 
-/// Placeholder response shape for the constrained-generation pipeline.
-/// M1 implements the Ollama call with JSON-mode output and parses the
-/// result into this shape for the coherence linter.
+/// A parsed, JSON-mode generation result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerationResult {
     pub filled: Value,
 }
 
+/// Errors from the local model, in plain English. Every variant is
+/// recoverable by the caller: fall back to seeded template content.
+#[derive(Debug)]
+pub enum LlmError {
+    /// The endpoint refused the connection or timed out.
+    Unreachable(String),
+    /// The endpoint answered, but not with parseable JSON in the window.
+    BadResponse(String),
+    /// The model's JSON did not fill every requested slot.
+    Incomplete { missing: Vec<String> },
+}
+
+impl std::fmt::Display for LlmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LlmError::Unreachable(e) => {
+                write!(f, "local model unreachable ({e}); is Ollama serving?")
+            }
+            LlmError::BadResponse(e) => write!(f, "local model returned unusable output: {e}"),
+            LlmError::Incomplete { missing } => write!(
+                f,
+                "local model left slots unfilled: {}; using the seeded variant instead",
+                missing.join(", ")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LlmError {}
+
+/// Async client for a local Ollama instance. Owns no connection pool
+/// beyond reqwest's; one client per session is fine at this scale.
+pub struct OllamaClient {
+    http: reqwest::Client,
+    endpoint: String,
+    model: String,
+    timeout: std::time::Duration,
+}
+
+impl OllamaClient {
+    /// `endpoint` is the Ollama base URL, e.g. http://127.0.0.1:11434.
+    pub fn new(endpoint: &str, model: &str, timeout: std::time::Duration) -> Self {
+        // Client construction only fails on invalid TLS config, which
+        // cannot happen with rustls defaults; an infallible builder is
+        // the honest API here.
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        OllamaClient {
+            http,
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            model: model.to_string(),
+            timeout,
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Ask the model to fill the requested slots as JSON (Ollama
+    /// `format: "json"` constrains output). Returns `LlmError` on any
+    /// failure; never panics, never invents slots.
+    pub async fn fill_slots(&self, request: &GenerationRequest) -> Result<GenerationResult, LlmError> {
+        let prompt = build_prompt(request);
+        let filled = self.generate_json_object(&prompt, &request.slots).await?;
+        Ok(GenerationResult { filled })
+    }
+
+    /// General constrained-JSON generation: the caller supplies the
+    /// full prompt and the slots the returned object must contain.
+    /// Shared by slot-filling and the attacker harness's tool choice.
+    pub async fn generate_json_object(
+        &self,
+        prompt: &str,
+        slots: &[String],
+    ) -> Result<Value, LlmError> {
+        let body = serde_json::json!({
+            "model": self.model,
+            "prompt": prompt,
+            "stream": false,
+            "format": "json",
+            "options": {"temperature": 0.7},
+        });
+
+        let response = self
+            .http
+            .post(format!("{}/api/generate", self.endpoint))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| LlmError::Unreachable(e.to_string()))?;
+
+        if !response.status().is_success() {
+            return Err(LlmError::Unreachable(format!(
+                "endpoint answered {}",
+                response.status()
+            )));
+        }
+        let payload: Value = response
+            .json()
+            .await
+            .map_err(|e| LlmError::BadResponse(e.to_string()))?;
+        let text = payload
+            .get("response")
+            .and_then(Value::as_str)
+            .ok_or_else(|| LlmError::BadResponse("no response field".to_string()))?;
+
+        let filled: Value = serde_json::from_str(text)
+            .map_err(|e| LlmError::BadResponse(format!("model output was not JSON: {e}")))?;
+        let missing: Vec<String> = slots
+            .iter()
+            .filter(|s| filled.get(*s).is_none())
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(LlmError::Incomplete { missing });
+        }
+        Ok(filled)
+    }
+
+    /// Cheap liveness probe: lists models at the endpoint. Used by the
+    /// harness before a run so a dead server fails fast with a clear
+    /// reason instead of burning a turn.
+    pub async fn is_serving(&self) -> Result<bool, LlmError> {
+        let response = self
+            .http
+            .get(format!("{}/api/tags", self.endpoint))
+            .send()
+            .await
+            .map_err(|e| LlmError::Unreachable(e.to_string()))?;
+        if !response.status().is_success() {
+            return Ok(false);
+        }
+        let payload: Value = response
+            .json()
+            .await
+            .map_err(|e| LlmError::BadResponse(e.to_string()))?;
+        let present = payload
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .any(|m| m.get("name").and_then(Value::as_str) == Some(self.model.as_str()))
+            })
+            .unwrap_or(false);
+        Ok(present)
+    }
+
+    /// Paraphrase an ops-style text in the persona voice while keeping
+    /// every hostname, token, and identifier exactly as written. The
+    /// caller lints the result against world facts before admitting it.
+    /// JSON mode keeps a 3B model on the rails; any parse or shape
+    /// problem is a plain `LlmError`, never a panic.
+    pub async fn rewrite(&self, voice: &str, original: &str) -> Result<String, LlmError> {
+        let prompt = format!(
+            "{voice}\n\nRewrite the following operations text in your own words. \
+             Keep every hostname, token, credential, name, number, and path \
+             exactly as written. Change only phrasing and sentence order. \
+             Answer with a single JSON object of the shape \
+             {{\"rewrite\": \"<the rewritten text>\"}} and nothing else.\n\n\
+             TEXT:\n{original}"
+        );
+        let body = serde_json::json!({
+            "model": self.model,
+            "prompt": prompt,
+            "stream": false,
+            "format": "json",
+            "options": {"temperature": 0.8},
+        });
+        let response = self
+            .http
+            .post(format!("{}/api/generate", self.endpoint))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| LlmError::Unreachable(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(LlmError::Unreachable(format!(
+                "endpoint answered {}",
+                response.status()
+            )));
+        }
+        let payload: Value = response
+            .json()
+            .await
+            .map_err(|e| LlmError::BadResponse(e.to_string()))?;
+        let text = payload
+            .get("response")
+            .and_then(Value::as_str)
+            .ok_or_else(|| LlmError::BadResponse("no response field".to_string()))?;
+        let parsed: Value = serde_json::from_str(text)
+            .map_err(|e| LlmError::BadResponse(format!("model output was not JSON: {e}")))?;
+        parsed
+            .get("rewrite")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
+            .ok_or_else(|| LlmError::BadResponse("no rewrite field".to_string()))
+    }
+
+    /// Timeout the client was built with; surfaced for operator logs.
+    pub fn timeout(&self) -> std::time::Duration {
+        self.timeout
+    }
+}
+
+/// Build the slot-filling prompt: voice, facts as hard constraints, and
+/// the exact JSON shape expected back. Small models follow structure
+/// better than instructions, so the shape leads.
+fn build_prompt(request: &GenerationRequest) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(&request.voice);
+    prompt.push_str("\n\nFill every slot in the JSON object below. ");
+    prompt.push_str("Answer with a single JSON object and nothing else.\n");
+    if !request.facts.is_empty() {
+        prompt.push_str("These world facts are fixed; never contradict them:\n");
+        for fact in &request.facts {
+            prompt.push_str(&format!("- {} = {}\n", fact.key, fact.value));
+        }
+    }
+    prompt.push_str("Required JSON shape: {");
+    let shape: Vec<String> = request
+        .slots
+        .iter()
+        .map(|s| format!("\"{s}\": \"...\""))
+        .collect();
+    prompt.push_str(&shape.join(", "));
+    prompt.push('}');
+    prompt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_carries_voice_facts_and_shape() {
+        let req = GenerationRequest {
+            voice: "terse ops log".to_string(),
+            slots: vec!["hostname".to_string(), "error".to_string()],
+            facts: vec![mirage_core::Fact {
+                key: "infra.db.primary_host".to_string(),
+                value: "db01.internal".to_string(),
+                introduced_at: 3,
+                seeded: true,
+            }],
+        };
+        let prompt = build_prompt(&req);
+        assert!(prompt.contains("terse ops log"));
+        assert!(prompt.contains("infra.db.primary_host = db01.internal"));
+        assert!(prompt.contains("\"hostname\": \"...\""));
+        assert!(prompt.contains("\"error\": \"...\""));
+    }
 
     #[test]
     fn request_holds_slots_and_facts() {
@@ -45,5 +300,36 @@ mod tests {
         };
         assert_eq!(req.slots.len(), 2);
         assert_eq!(req.facts[0].key, "infra.db.primary_host");
+    }
+
+    #[test]
+    fn error_messages_are_plain_english() {
+        let e = LlmError::Incomplete {
+            missing: vec!["hostname".to_string()],
+        };
+        let text = e.to_string();
+        assert!(text.contains("hostname"));
+        assert!(!text.is_empty());
+    }
+
+    /// Live check against a running Ollama. Ignored by default because
+    /// the test host may not be serving; run explicitly with
+    /// `cargo test -p mirage-llm -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_ollama_fill_slots() {
+        let client = OllamaClient::new(
+            "http://127.0.0.1:11434",
+            "qwen2.5:3b",
+            std::time::Duration::from_secs(60),
+        );
+        let req = GenerationRequest {
+            voice: "terse ops log".to_string(),
+            slots: vec!["hostname".to_string(), "status".to_string()],
+            facts: vec![],
+        };
+        let result = client.fill_slots(&req).await;
+        assert!(result.is_ok(), "live generation failed: {:?}", result.err());
+        assert!(result.unwrap().filled.get("hostname").is_some());
     }
 }

@@ -18,6 +18,11 @@ serde_yaml_ng = "0.10"
 # network access added; the bundled C source is the well-audited SQLite
 # amalgamation, so no supply-chain surface beyond the crate itself.
 rusqlite = { version = "0.44", features = ["bundled"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "sync"] }
+# Security pass (KIMI.md IV), 2026-12-20: reqwest with default features
+# off and rustls-tls (no native-tls/openssl). Talks only to the Ollama
+# endpoint the operator configures (default 127.0.0.1:11434); no other
+# network surface. Transitive weight noted: hyper/tokio/rustls stack.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "sync", "time", "process"] }
 
 mirage-core = { path = "crates/mirage-core" }

@@ -98,7 +98,25 @@ async fn main() -> ExitCode {
     };
     let seed = std::env::var("MIRAGE_SEED").unwrap_or_else(|_| "m0-dev-seed".to_string());
 
-    match run_stdio(persona, store, &seed).await {
+    let mut session = match Session::new(persona, store, &seed, "pre-initialize") {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("mirage-server: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    // Optional local model for payload paraphrasing. Both variables must
+    // be set; without them the engine stays deterministic and template-
+    // driven, which is the zero-setup default.
+    if let (Ok(url), Ok(model)) = (
+        std::env::var("MIRAGE_LLM_URL"),
+        std::env::var("MIRAGE_LLM_MODEL"),
+    ) {
+        eprintln!("mirage-server: LLM paraphrase path enabled ({model} at {url})");
+        session = session.with_llm(&url, &model);
+    }
+
+    match run_stdio(session).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mirage-server: {e}");
@@ -109,17 +127,7 @@ async fn main() -> ExitCode {
 
 /// Read newline-delimited JSON-RPC frames until EOF, dispatch each
 /// through the session, and flush every batch of outgoing lines.
-async fn run_stdio(
-    persona: PersonaFile,
-    store: EventStore,
-    seed: &str,
-) -> Result<(), String> {
-    // The session identity is finalized by the client's initialize
-    // (clientInfo.name); start with a neutral label that initialize
-    // replaces before any event is written.
-    let mut session = Session::new(persona, store, seed, "pre-initialize")
-        .map_err(|e| format!("cannot restore session state: {e}"))?;
-
+async fn run_stdio(mut session: Session) -> Result<(), String> {
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut lines = tokio::io::AsyncBufReadExt::lines(stdin);
     let mut stdout = tokio::io::BufWriter::new(tokio::io::stdout());
@@ -129,7 +137,7 @@ async fn run_stdio(
         .await
         .map_err(|e| format!("stdin read failed: {e}"))?
     {
-        for out in session.handle_line(&line) {
+        for out in session.handle_line(&line).await {
             use tokio::io::AsyncWriteExt;
             stdout
                 .write_all(out.as_bytes())
@@ -147,10 +155,8 @@ async fn run_stdio(
             .map_err(|e| format!("stdout flush failed: {e}"))?;
     }
 
+    let session_id = session.session_id().to_string();
     session.finish();
-    eprintln!(
-        "mirage-server: session {} recorded (seed '{seed}')",
-        session.session_id()
-    );
+    eprintln!("mirage-server: session {session_id} recorded");
     Ok(())
 }

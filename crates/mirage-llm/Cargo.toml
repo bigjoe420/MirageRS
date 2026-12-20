@@ -7,4 +7,6 @@ license = "MIT"
 
 [dependencies]
 mirage-core = { path = "../mirage-core" }
+reqwest.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }

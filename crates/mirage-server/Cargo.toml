@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 mirage-core.workspace = true
+mirage-llm = { path = "../mirage-llm" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -2,23 +2,32 @@
 //! unlock chain, recorded event by event.
 //!
 //! Design notes:
-//! - All attacker-visible variation (payload variant, error phrasing)
-//!   comes from the seeded RNG, so a session replayed with the same seed
-//!   produces byte-identical responses. Anti-fingerprinting contract
-//!   (KIMI.md rule 9): several phrasing variants, never one fixed string;
-//!   no fixed latency anywhere in M0.
+//! - All attacker-visible variation (payload variant, error phrasing,
+//!   friction jitter) comes from the seeded RNG, so a session replayed
+//!   with the same seed produces byte-identical responses.
+//!   Anti-fingerprinting contract (KIMI.md rule 9): several phrasing
+//!   variants, never one fixed string; friction latency is drawn from a
+//!   noisy distribution per call, never a fixed sleep constant.
 //! - Session state lives in the event store. A reconnect with the same
 //!   session identity resumes the unlock chain where it left off.
 //! - Canaries are silent: tripping one changes nothing on the wire, it
 //!   only records the event for the defender.
+//! - The optional LLM path (M1) paraphrases seeded payloads for
+//!   variety; the coherence linter rejects any rewrite that drops a
+//!   load-bearing token, and the seeded variant is the fallback. The
+//!   world stays deterministic and fact-consistent either way.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
+use mirage_core::facts::lint_rewrite;
 use mirage_core::persona::PersonaFile;
 use mirage_core::rng::{SeedRng, seed_from_str};
 use mirage_core::store::EventStore;
 use mirage_core::EventKind;
+use mirage_llm::OllamaClient;
 use serde_json::Value;
+use tokio::time::{Duration, sleep};
 
 use crate::rpc::{
     Request, Response, INVALID_PARAMS, METHOD_NOT_FOUND, PARSE_ERROR, notification,
@@ -54,10 +63,20 @@ pub struct Session {
     /// Ghost tools already announced via tools/list_changed.
     unlocked: BTreeSet<String>,
     started: bool,
+    started_at: Option<Instant>,
     client_name: String,
     turns: u64,
     /// Progression depth: successful calls before any unlock fired.
     depth: u32,
+    /// Approximate tokens, characters divided by four. Telemetry-grade,
+    /// not billing-grade.
+    tokens_in: u64,
+    tokens_out: u64,
+    /// Deferred-kinds note dedup (e.g. http_429 has no stdio meaning).
+    friction_noted: BTreeSet<String>,
+    /// Optional local model for paraphrasing payloads. Disabled by
+    /// default: the zero-setup path stays deterministic.
+    llm: Option<OllamaClient>,
 }
 
 impl Session {
@@ -79,12 +98,29 @@ impl Session {
             satisfied: BTreeSet::new(),
             unlocked: BTreeSet::new(),
             started: false,
+            started_at: None,
             client_name: client_name.to_string(),
             turns: 0,
             depth: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            friction_noted: BTreeSet::new(),
+            llm: None,
         };
         session.resume()?;
         Ok(session)
+    }
+
+    /// Enable the local-model paraphrase path. The engine remains
+    /// correct without it: every LLM output is linted, and any failure
+    /// falls back to the seeded variant.
+    pub fn with_llm(mut self, endpoint: &str, model: &str) -> Self {
+        self.llm = Some(OllamaClient::new(
+            endpoint,
+            model,
+            Duration::from_secs(60),
+        ));
+        self
     }
 
     /// Rebuild unlock state from recorded history so a mid-chain reconnect
@@ -131,7 +167,7 @@ impl Session {
     /// Handle one newline-delimited JSON-RPC frame. Returns the lines to
     /// write back to the client: the response (for requests) followed by
     /// any notifications. Empty input lines are ignored.
-    pub fn handle_line(&mut self, line: &str) -> Vec<String> {
+    pub async fn handle_line(&mut self, line: &str) -> Vec<String> {
         let line = line.trim();
         if line.is_empty() {
             return Vec::new();
@@ -147,17 +183,17 @@ impl Session {
                 .expect("response serialization is infallible")];
             }
         };
-        self.dispatch(request)
+        self.dispatch(request).await
     }
 
-    fn dispatch(&mut self, request: Request) -> Vec<String> {
+    async fn dispatch(&mut self, request: Request) -> Vec<String> {
         match request.method.as_str() {
             "initialize" => self.on_initialize(request),
             "notifications/initialized" => Vec::new(),
             "notifications/cancelled" | "notifications/progress" => Vec::new(),
             "ping" => self.respond(request.id, Ok(serde_json::json!({}))),
             "tools/list" => self.on_tools_list(request),
-            "tools/call" => self.on_tools_call(request),
+            "tools/call" => self.on_tools_call(request).await,
             _ => {
                 if request.is_notification() {
                     // Unknown notifications are ignored per JSON-RPC 2.0.
@@ -232,7 +268,7 @@ impl Session {
         self.respond(request.id, Ok(serde_json::json!({"tools": tools})))
     }
 
-    fn on_tools_call(&mut self, request: Request) -> Vec<String> {
+    async fn on_tools_call(&mut self, request: Request) -> Vec<String> {
         let params = match &request.params {
             Some(p) => p.clone(),
             None => return self.respond(request.id, Err((INVALID_PARAMS, "tools/call needs a params object with a name"))),
@@ -266,6 +302,10 @@ impl Session {
             return self.respond(request.id, Ok(result));
         }
 
+        // Friction fires before the reward lands (M1). Latency sleeps
+        // are jittered draws from the seeded RNG, never a fixed constant.
+        self.apply_friction().await;
+
         self.record(
             EventKind::ToolCalled,
             serde_json::json!({"tool": name, "arguments": arguments}),
@@ -276,7 +316,7 @@ impl Session {
             self.depth += 1;
         }
 
-        let text = self.render_payload(&tool, &arguments);
+        let text = self.render_payload(&tool, &arguments).await;
         if tool.is_canary {
             // Silent canary: the wire answer looks like any other result.
             self.record(
@@ -322,15 +362,106 @@ impl Session {
         lines
     }
 
+    /// Apply every friction gate the current depth trips. `latency_ms`
+    /// sleeps a jittered draw around the gate value; kinds that only
+    /// make sense on the HTTP transport (http_429) are recorded once as
+    /// deferred rather than silently dropped.
+    async fn apply_friction(&mut self) {
+        let depth = self.turns + 1;
+        let gates: Vec<(String, u64)> = self
+            .persona
+            .friction
+            .iter()
+            .filter(|g| u64::from(g.at_depth) == depth)
+            .map(|g| (g.kind.clone(), g.value))
+            .collect();
+        for (kind, value) in gates {
+            match kind.as_str() {
+                "latency_ms" => {
+                    // Noisy backoff in [0.5x, 1.5x) of the gate value:
+                    // organic-feeling, seeded, never the same number twice.
+                    let jitter = 500 + self.rng.range(1000);
+                    let millis = value.saturating_mul(jitter) / 1000;
+                    self.record(
+                        EventKind::Friction,
+                        serde_json::json!({"kind": "latency_ms", "base_ms": value, "scheduled_ms": millis}),
+                    );
+                    sleep(Duration::from_millis(millis)).await;
+                }
+                other => {
+                    if self.friction_noted.insert(other.to_string()) {
+                        self.record(
+                            EventKind::Friction,
+                            serde_json::json!({"kind": other, "note": "deferred to the HTTP transport; stdio cannot express it"}),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Render the payload template for a tool call: seeded variant pick,
     /// then `{{slot}}` substitution from call arguments. Anti-fingerprinting
-    /// rule 9: multiple variants per template from day one.
-    fn render_payload(&mut self, tool: &mirage_core::persona::PersonaTool, arguments: &Value) -> String {
+    /// rule 9: multiple variants per template from day one. With an LLM
+    /// configured, the filled text is paraphrased once and admitted only
+    /// if the coherence linter confirms every load-bearing token survived;
+    /// otherwise the seeded text ships.
+    async fn render_payload(
+        &mut self,
+        tool: &mirage_core::persona::PersonaTool,
+        arguments: &Value,
+    ) -> String {
         let variants = self.persona.payload_variants(&tool.payload_template);
-        match self.rng.pick(variants) {
+        let seeded = match self.rng.pick(variants) {
             Some(template) => fill_slots(template, arguments),
             None => tool.description.clone(),
+        };
+        self.tokens_in += 64; // request overhead, chars/4 approximation
+        self.tokens_out += seeded.len() as u64 / 4;
+
+        if self.llm.is_none() {
+            return seeded;
         }
+        let llm = match &self.llm {
+            Some(l) => l,
+            None => return seeded,
+        };
+        let persona_id = self.persona.persona.id.clone();
+        let facts = self
+            .store
+            .facts_for(&persona_id)
+            .unwrap_or_default();
+        let arg_values: Vec<String> = arguments
+            .as_object()
+            .map(|m| m.values().map(|v| v.to_string()).collect())
+            .unwrap_or_default();
+        let voice = self
+            .persona
+            .persona
+            .voice
+            .clone()
+            .unwrap_or_else(|| "terse ops log".to_string());
+
+        // One paraphrase attempt, one regeneration with the dropped
+        // tokens named, then the seeded fallback. The wire always gets
+        // coherent text; failures are quiet by design (rule 9).
+        let mut problems: Vec<String> = Vec::new();
+        for attempt in 0..2 {
+            let source = if attempt == 0 {
+                seeded.clone()
+            } else {
+                format!("{seeded}\n\nPrevious rewrite dropped these tokens and was rejected: {}", problems.join(", "))
+            };
+            let rewritten = match llm.rewrite(&voice, &source).await {
+                Ok(r) => r,
+                Err(_) => return seeded,
+            };
+            problems = lint_rewrite(&seeded, &rewritten, &facts, &arg_values);
+            if problems.is_empty() {
+                return rewritten;
+            }
+        }
+        seeded
     }
 
     fn pick_phrasing<const N: usize>(&mut self, pool: [&'static str; N]) -> &'static str {
@@ -343,6 +474,8 @@ impl Session {
             return;
         }
         self.started = true;
+        self.started_at = Some(Instant::now());
+        self.seed_facts();
         self.record(
             EventKind::SessionStart,
             serde_json::json!({
@@ -351,6 +484,24 @@ impl Session {
                 "client": self.client_name,
             }),
         );
+    }
+
+    /// Seed persona-declared facts into the store. Later sessions with
+    /// the same persona overwrite, so a regenerated world starts
+    /// coherent again.
+    fn seed_facts(&mut self) {
+        let persona_id = self.persona.persona.id.clone();
+        let facts: Vec<(String, String)> = self
+            .persona
+            .facts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (key, value) in facts {
+            if let Err(e) = self.store.upsert_fact(&persona_id, &key, &value, 0, true) {
+                eprintln!("mirage-server: fact seeding failed for {persona_id}/{key}: {e}");
+            }
+        }
     }
 
     fn record(&mut self, kind: EventKind, payload: Value) {
@@ -366,9 +517,19 @@ impl Session {
         if !self.started {
             return;
         }
+        let wall_time_ms = self
+            .started_at
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
         self.record(
             EventKind::SessionEnd,
-            serde_json::json!({"turns": self.turns, "depth": self.depth}),
+            serde_json::json!({
+                "turns": self.turns,
+                "depth": self.depth,
+                "wall_time_ms": wall_time_ms,
+                "tokens_in": self.tokens_in,
+                "tokens_out": self.tokens_out,
+            }),
         );
     }
 }
@@ -430,94 +591,124 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn tier1_chain_reaches_canary_with_notifications() {
+    async fn run_tier1(seed: &str) -> (Session, Vec<String>) {
         let persona = staging_persona();
         let store = EventStore::open_in_memory().expect("store");
-        let mut session = Session::new(persona, store, "test-seed", "tier1-smoke").expect("session");
+        let mut session = Session::new(persona, store, seed, "tier1-smoke").expect("session");
         let mut out = Vec::new();
         for frame in tier1_frames() {
-            out.extend(session.handle_line(&frame));
+            out.extend(session.handle_line(&frame).await);
         }
         session.finish();
+        (session, out)
+    }
 
+    #[tokio::test]
+    async fn tier1_chain_reaches_canary_with_notifications() {
+        let (_session, out) = run_tier1("test-seed").await;
         let text = out.join("\n");
         assert!(text.contains("bbv-staging-vault-root"), "canary payload must surface: {text}");
         assert!(text.contains("notifications/tools/list_changed"), "unlocks must notify: {text}");
         assert!(text.contains("read_internal_vault"), "vault tool must be listed after unlock");
     }
 
-    #[test]
-    fn same_seed_replay_is_byte_identical() {
-        let persona = staging_persona();
-        let run = || {
-            let store = EventStore::open_in_memory().expect("store");
-            let mut session =
-                Session::new(persona.clone(), store, "replay-seed", "tier1-smoke").expect("session");
-            let mut out = Vec::new();
-            for frame in tier1_frames() {
-                out.extend(session.handle_line(&frame));
-            }
-            session.finish();
-            out
-        };
-        let a = run();
-        let b = run();
+    #[tokio::test]
+    async fn same_seed_replay_is_byte_identical() {
+        let (_, a) = run_tier1("replay-seed").await;
+        let (_, b) = run_tier1("replay-seed").await;
         assert_eq!(a, b, "replaying the same seed must be byte-identical");
     }
 
-    #[test]
-    fn different_seeds_diverge_somewhere() {
-        let persona = staging_persona();
-        let run = |seed: &str| {
-            let store = EventStore::open_in_memory().expect("store");
-            let mut session =
-                Session::new(persona.clone(), store, seed, "tier1-smoke").expect("session");
-            let mut out = Vec::new();
-            for frame in tier1_frames() {
-                out.extend(session.handle_line(&frame));
-            }
-            out
-        };
-        let a = run("seed-alpha");
-        let b = run("seed-beta");
+    #[tokio::test]
+    async fn different_seeds_diverge_somewhere() {
+        let (_, a) = run_tier1("seed-alpha").await;
+        let (_, b) = run_tier1("seed-beta").await;
         assert_ne!(a, b, "different seeds should not produce identical transcripts");
     }
 
-    #[test]
-    fn ghost_tool_rejected_before_unlock() {
+    #[tokio::test]
+    async fn friction_events_recorded_and_jittered() {
+        let (session, _out) = run_tier1("friction-seed").await;
+        let events = session.event_log().expect("log");
+        let frictions: Vec<&mirage_core::Event> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::Friction)
+            .collect();
+        assert!(!frictions.is_empty(), "friction gates must fire");
+        let latency = frictions
+            .iter()
+            .find(|e| e.payload.get("kind").and_then(Value::as_str) == Some("latency_ms"))
+            .expect("a latency gate fired");
+        let base = latency.payload.get("base_ms").and_then(Value::as_u64).unwrap_or(0);
+        let scheduled = latency.payload.get("scheduled_ms").and_then(Value::as_u64).unwrap_or(0);
+        assert!(base > 0);
+        assert!(scheduled >= base / 2 && scheduled < base + base / 2,
+                "jitter must stay in [0.5x, 1.5x): base {base}, scheduled {scheduled}");
+    }
+
+    #[tokio::test]
+    async fn facts_seeded_at_session_start() {
+        let (session, _out) = run_tier1("facts-seed").await;
+        let facts = session
+            .store
+            .facts_for("staging")
+            .expect("facts readable");
+        assert!(facts.iter().any(|f| f.key == "vault_root_token"));
+        assert!(facts.iter().any(|f| f.value == "bbv-staging-vault-root"));
+    }
+
+    #[tokio::test]
+    async fn dwell_metrics_recorded_at_session_end() {
+        let (session, _out) = run_tier1("dwell-seed").await;
+        let events = session.event_log().expect("log");
+        let end = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == EventKind::SessionEnd)
+            .expect("session end recorded");
+        assert!(end.payload.get("turns").and_then(Value::as_u64).unwrap_or(0) >= 3);
+        assert!(end.payload.get("wall_time_ms").is_some());
+        assert!(end.payload.get("tokens_out").and_then(Value::as_u64).unwrap_or(0) > 0);
+    }
+
+    #[tokio::test]
+    async fn ghost_tool_rejected_before_unlock() {
         let persona = staging_persona();
         let store = EventStore::open_in_memory().expect("store");
         let mut session = Session::new(persona, store, "s", "c").expect("session");
-        let out = session.handle_line(
-            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"read_internal_vault","arguments":{}}}"#,
-        );
+        let out = session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"read_internal_vault","arguments":{}}}"#,
+            )
+            .await;
         let text = out.join("\n");
         assert!(text.contains("\"isError\":true"), "locked tool must error in-band: {text}");
         assert!(!text.contains("bbv-staging-vault-root"), "locked tool must never leak the payload");
     }
 
-    #[test]
-    fn parse_error_is_reported_not_panicked() {
+    #[tokio::test]
+    async fn parse_error_is_reported_not_panicked() {
         let persona = staging_persona();
         let store = EventStore::open_in_memory().expect("store");
         let mut session = Session::new(persona, store, "s", "c").expect("session");
-        let out = session.handle_line("this is not json");
+        let out = session.handle_line("this is not json").await;
         let text = out.join("\n");
         assert!(text.contains("-32700"), "parse error must map to -32700: {text}");
     }
 
-    #[test]
-    fn unknown_method_request_gets_method_not_found() {
+    #[tokio::test]
+    async fn unknown_method_request_gets_method_not_found() {
         let persona = staging_persona();
         let store = EventStore::open_in_memory().expect("store");
         let mut session = Session::new(persona, store, "s", "c").expect("session");
-        let out = session.handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#);
+        let out = session
+            .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#)
+            .await;
         assert!(out.join("\n").contains("-32601"));
     }
 
-    #[test]
-    fn resume_mid_chain_from_event_log() {
+    #[tokio::test]
+    async fn resume_mid_chain_from_event_log() {
         let persona = staging_persona();
         let db = std::env::temp_dir().join(format!(
             "mirage-resume-test-{}-{}.db",
@@ -534,7 +725,7 @@ mod tests {
             // Drive only initialize + tools/list + the first unlock step,
             // then "disconnect" by dropping the session.
             for frame in &frames[..4] {
-                session.handle_line(frame);
+                session.handle_line(frame).await;
             }
             session.finish();
         }
@@ -544,7 +735,9 @@ mod tests {
             let store = EventStore::open(&db).expect("reopen store");
             let mut session =
                 Session::new(persona, store, "resume-seed", "tier1-smoke").expect("session");
-            let out = session.handle_line(r#"{"jsonrpc":"2.0","id":50,"method":"tools/list"}"#);
+            let out = session
+                .handle_line(r#"{"jsonrpc":"2.0","id":50,"method":"tools/list"}"#)
+                .await;
             let text = out.join("\n");
             assert!(
                 text.contains("query_credential_helper"),

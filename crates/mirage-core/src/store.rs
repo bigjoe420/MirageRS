@@ -89,6 +89,15 @@ CREATE TABLE IF NOT EXISTS events (
     checksum       TEXT NOT NULL,
     PRIMARY KEY (session_id, seq)
 );
+
+CREATE TABLE IF NOT EXISTS facts (
+    persona_id     TEXT NOT NULL,
+    key            TEXT NOT NULL,
+    value          TEXT NOT NULL,
+    introduced_at  INTEGER NOT NULL,
+    seeded         INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (persona_id, key)
+);
 ";
 
 /// Append-only event log backed by SQLite.
@@ -204,6 +213,55 @@ impl EventStore {
             events.push(event);
         }
         Ok(events)
+    }
+
+    /// Seed or replace a world fact for a persona. Facts are the single
+    /// source of truth the coherence linter enforces; the latest write
+    /// wins so regenerated worlds can overwrite stale facts.
+    pub fn upsert_fact(
+        &mut self,
+        persona_id: &str,
+        key: &str,
+        value: &str,
+        introduced_at: u64,
+        seeded: bool,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO facts (persona_id, key, value, introduced_at, seeded)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (persona_id, key)
+                 DO UPDATE SET value = ?3, introduced_at = ?4, seeded = ?5",
+                params![persona_id, key, value, introduced_at as i64, seeded as i64],
+            )
+            .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// All facts currently pinned for a persona, key order stable.
+    pub fn facts_for(&self, persona_id: &str) -> Result<Vec<crate::Fact>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT key, value, introduced_at, seeded FROM facts
+                 WHERE persona_id = ?1 ORDER BY key ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![persona_id], |row| {
+                Ok(crate::Fact {
+                    key: row.get(0)?,
+                    value: row.get(1)?,
+                    introduced_at: row.get::<_, i64>(2)? as u64,
+                    seeded: row.get::<_, i64>(3)? != 0,
+                })
+            })
+            .map_err(sqlite_err)?;
+        let mut facts = Vec::new();
+        for row in rows {
+            facts.push(row.map_err(sqlite_err)?);
+        }
+        Ok(facts)
     }
 }
 

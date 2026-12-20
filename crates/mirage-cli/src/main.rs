@@ -37,13 +37,20 @@ const SIM_FRAMES: [&str; 6] = [
 ];
 
 fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("mirage-cli: could not start the async runtime: {e}");
+            return ExitCode::from(1);
+        }
+    };
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
         Some("--help") | Some("-h") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some("--simulate") => run_simulate(),
+        Some("--simulate") => runtime.block_on(run_simulate()),
         Some(other) => {
             eprintln!("mirage-cli: unknown argument '{other}'.\n\n{USAGE}");
             ExitCode::from(2)
@@ -55,7 +62,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_simulate() -> ExitCode {
+async fn run_simulate() -> ExitCode {
     let persona = match PersonaFile::load_yaml(SIM_PERSONA)
         .map_err(|e| e.to_string())
         .and_then(|p| p.validate().map(|()| p).map_err(|e| e.to_string()))
@@ -87,7 +94,7 @@ fn run_simulate() -> ExitCode {
     println!("driving the real session engine; the event log renders what the defender sees\n");
 
     for frame in SIM_FRAMES {
-        for line in session.handle_line(frame) {
+        for line in session.handle_line(frame).await {
             // Wire traffic stays invisible in the operator view; the
             // interesting story is in the event log below.
             let _ = line;

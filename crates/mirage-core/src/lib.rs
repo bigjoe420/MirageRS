@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod facts;
 pub mod persona;
 pub mod rng;
 pub mod store;

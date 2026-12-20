@@ -53,6 +53,11 @@ pub struct PersonaFile {
     /// slots with call arguments and picks among variants by seed.
     #[serde(default)]
     pub payloads: BTreeMap<String, PayloadTemplate>,
+    /// World facts seeded into the fact store at session start.
+    /// Generated text is linted against these; contradictions are
+    /// regenerated or fall back to a seeded variant.
+    #[serde(default)]
+    pub facts: BTreeMap<String, String>,
     /// Friction gates (M1+); parsed now so the schema is stable.
     #[serde(default)]
     pub friction: Vec<FrictionGate>,
