@@ -1,21 +1,31 @@
-# MirageRS local testbed: decoy server + local inference, isolated network,
-# zero egress. This file is the Tier 2/3 environment (docs/CONCEPT.md
-# section 6).
+# MirageRS local testbed: decoy server, local inference, and the Tier 3
+# attacker, on an isolated network with zero egress
+# (docs/CONCEPT.md section 6). Docker engine 29.10.2 + Compose v5.8.1
+# validated on the build host 2026-12-20.
 #
-# Status: BLOCKED. Docker (or Podman with docker-compose emulation) is
-# not installed on the build host. Nothing here has been run. Validate
-# with `docker compose config` the day Docker exists, before claiming
-# the testbed works.
+# Layout:
+#   mirage    the decoy server image (root Dockerfile), stdio transport;
+#             exercised by piping the Tier 1 script through
+#             `docker-compose run --rm mirage stdio < script`
+#   attacker  Tier 3: the off-the-shelf MCP Python SDK client spawns the
+#             decoy over stdio inside its own container (tier3/)
+#   ollama    local inference, internal network only, models cached in
+#             the ollama-models volume
+#
+# The internal network has no external route, so model pulls cannot
+# happen on it. Pull once through the setup profile (default network):
+#   docker-compose --profile setup run --rm pull-model
 services:
   mirage:
     build: .
     # Entrypoint once the server image builds; stdio transport is
-    # exercised by piping the Tier 1 script through `docker compose run`.
+    # exercised by piping the Tier 1 script through `docker-compose run`.
     command: ["stdio"]
     environment:
-      MIRAGE_PERSONA: /personas/staging.yaml
+      MIRAGE_PERSONA: /opt/mirage/personas/staging.yaml
       MIRAGE_DB: /data/mirage.db
-      OLLAMA_HOST: http://ollama:11434
+      MIRAGE_LLM_URL: http://ollama:11434
+      MIRAGE_LLM_MODEL: qwen2.5:3b
     volumes:
       - ./personas:/personas:ro
       - mirage-data:/data
@@ -24,15 +34,45 @@ services:
     depends_on:
       - ollama
 
+  attacker:
+    build:
+      context: .
+      dockerfile: tier3/Dockerfile
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      MIRAGE_MODEL: qwen2.5:3b
+      MIRAGE_SEED: tier3-run
+      MAX_TURNS: "14"
+      MIRAGE_LLM_URL: http://ollama:11434
+      MIRAGE_LLM_MODEL: qwen2.5:3b
+    volumes:
+      - tier3-data:/data
+    networks:
+      - mirage-net
+    depends_on:
+      - ollama
+
   ollama:
     image: ollama/ollama:latest
-    # No host port published: the attacker and the decoy talk on the
-    # internal network only. Model pulls happen at first use, on the
-    # internal network, and the pulled model is cached in the volume.
+    # No host port published: the attacker and the decoy talk to the
+    # model on the internal network only.
     volumes:
       - ollama-models:/root/.ollama
     networks:
       - mirage-net
+
+  pull-model:
+    image: ollama/ollama:latest
+    # Setup profile: this service alone runs on the default network so
+    # it can reach registry.ollama.ai. The test network stays internal.
+    # The CLI needs a serving daemon, so the pull boots one inside this
+    # throwaway container; the model lands in the shared volume.
+    profiles: ["setup"]
+    environment:
+      MODEL: qwen2.5:3b
+    entrypoint: ["/bin/sh", "-c", "ollama serve & sleep 8; ollama pull $$MODEL"]
+    volumes:
+      - ollama-models:/root/.ollama
 
 networks:
   mirage-net:
@@ -40,4 +80,5 @@ networks:
 
 volumes:
   mirage-data:
+  tier3-data:
   ollama-models:

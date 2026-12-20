@@ -1,0 +1,10 @@
+# Keep the build context small and the journals out of the image layers.
+target/
+.git/
+*.db
+KIMI.md
+ROADMAP.md
+PROGRESS.md
+HANDOFF.md
+DX-NOTES.md
+VIDEO-SCRIPT.md
