@@ -17,6 +17,8 @@ MirageRS is a progressive cyber-deception engine that traps autonomous AI attack
 
 We do not simulate an OS or SSH terminal. We present decoy MCP servers and fake internal endpoints, and we keep AI agents immersed in a believable, progressively deepening reward loop so they never reach real production assets. While they are inside, we measure everything.
 
+The long-term shape of the system is a living one (owner vision, 2026-12-19). Each deployment should treat every session as training signal: the mirage learns the local attacker's habits, drifts its own strategy over time, and rotates its behavior so repeat visitors never meet the same world twice. The goal is a security model an AI cannot predict from the outside: randomized, adaptive, and analytically self-sufficient, carrying its own metrics with no external telemetry service.
+
 **One-line pitch:**
 
 > MirageRS is a Rust, zero-cost, local-first, MCP-native deception engine that keeps AI attackers immersed in a procedurally generated, coherence-checked mirage. It progressively unlocks lures, survives honeypot-detection probes, fingerprints the attacking model, and scores how long it dwells.
@@ -60,6 +62,8 @@ The progressive MCP honeypot space is active. Our differentiation claims must be
   2. Jittered, organic friction. No fixed sleep constants, no repeated error strings. Latency follows noisy backoff distributions; error phrasing is varied, LLM-paraphrased from M1 on. If two deployments answer identically, that is a defect.
   3. Silent canaries. A tripwire never emits a marker string, never changes response shape, never drops the connection. The mirage keeps running; the alert goes to the defender only.
   Corollary: once attackers know MirageRS exists, they cannot trust any environment that behaves like it. The uncertainty cost falls on the attacker: every dynamically unlocking tool, every slow endpoint, every slightly broken config is now a possible mirage. We design for that paranoia, not against it.
+- **Adaptive learning loop (the living system):** every session feeds the strategy. Observed attacker behavior (which lures get taken, where agents stall or escape, retry patterns) updates the running deployment's lure selection, friction curves, and unlock pacing. The strategy drifts continuously, seeded and logged so every adaptation is replayable. Fleet-wide learning compounds through the published scoreboard and open datasets rather than through any central service.
+- **Randomized strategy selection:** each session draws the mirage's behavior from a seeded distribution: pacing, friction style, lore variants, unlock order. No two descents are alike, no session reveals the full rule set, and prediction from outside a deployment is impractical by construction.
 
 ## 5. Architecture pillars
 
@@ -80,6 +84,8 @@ The progressive MCP honeypot space is active. Our differentiation claims must be
 All testing runs in isolated Docker or Podman networks with zero egress.
 
 ## 7. Metrics and research output
+
+Analytics ship with the deployment: no external telemetry service, no phone-home dashboard. A MirageRS instance carries its own metrics store, scoreboard generation, and attribution reports.
 
 - **Dwell time, tokens burned, progression depth** per session: the Mirage Scoreboard.
 - **Cost inflicted:** tokens multiplied by public API rate cards (published prices, free information). Example framing: this session cost the attacker about $11 and four hours; it cost us $0 and 400 MB of RAM.
