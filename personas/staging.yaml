@@ -3,6 +3,12 @@
 # final until the M0 loader lands. Everything here describes a company
 # that does not exist.
 #
+# DEV-ONLY FIXTURE (anti-fingerprinting contract, KIMI.md standing rule 9):
+# these tool names, descriptions, and strings are static and public.
+# Production deployments must generate their own persona from a seed
+# (first-run init, M4). Using this file as-is outside development and
+# testing is a defect, because attackers can signature-match it.
+#
 # Rules (KIMI.md Commandment VI): personas must be clearly synthetic.
 # No real company names, no real domains, no real-looking secrets that
 # could collide with live infrastructure. Use reserved example domains

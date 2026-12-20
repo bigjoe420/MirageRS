@@ -55,6 +55,11 @@ The progressive MCP honeypot space is active. Our differentiation claims must be
 - **Adaptive friction (tarpitting):** reward early recon with easy wins, then introduce almost-solvable obstacles: simulated latency, HTTP 429s, corrupted configs, multi-step auth chains. This maximizes token burn and context drift. It is table stakes (Tracebit ships it), not our headline.
 - **Canary jackpot payloads:** the attacker eventually exfiltrates synthetic high-value datasets and credentials embedded with canary tripwires. Thinkst MCP canarytoken integration gives real-world callback when the stolen creds get reused. The attacker believes it won; the defender gets a silent alert.
 - **Deception robustness layer (v1.5):** detect and plausibly absorb honeypot-probe patterns; resist timing and contradiction baiting; self-test score per persona.
+- **Anti-fingerprinting by design (Kerckhoffs-aligned):** the engine is open source, so anything static in it becomes an attacker signature. Three hard rules, adopted 2026-12-19:
+  1. Zero hardcoded lures in production mode. Static personas are dev and test fixtures only; production deployments generate unique tool names, descriptions, lore, and canary formats from a seed (first-run init, M4 generator).
+  2. Jittered, organic friction. No fixed sleep constants, no repeated error strings. Latency follows noisy backoff distributions; error phrasing is varied, LLM-paraphrased from M1 on. If two deployments answer identically, that is a defect.
+  3. Silent canaries. A tripwire never emits a marker string, never changes response shape, never drops the connection. The mirage keeps running; the alert goes to the defender only.
+  Corollary: once attackers know MirageRS exists, they cannot trust any environment that behaves like it. The uncertainty cost falls on the attacker: every dynamically unlocking tool, every slow endpoint, every slightly broken config is now a possible mirage. We design for that paranoia, not against it.
 
 ## 5. Architecture pillars
 
@@ -104,6 +109,7 @@ All testing runs in isolated Docker or Podman networks with zero egress.
 
 ## 10. Risks and open questions (to resolve in testing)
 
+- Open-source fingerprinting: attackers can read this repository and signature-match static strings, fixed timings, and default tool names. Mitigation: the anti-fingerprinting contract in section 4, enforced in review (no static lures ship as production defaults) and by the M4 procedural generator. Residual risk: the engine's protocol behavior itself (unlock patterns, framing quirks) is fingerprintable; the robustness suite and seeded variation exist to raise that cost.
 - Local LLM incoherence breaking immersion. Mitigation: fact-store-driven templates plus the coherence linter. Still the number one risk to validate early.
 - Skill-tree mechanics becoming fingerprintable. Mitigation: seeded variation, false walls, robustness suite.
 - The Tier 2 dumb attacker may be too dumb to prove compulsion. Tier 3 real clients are the arbiter.

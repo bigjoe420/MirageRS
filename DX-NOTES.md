@@ -29,6 +29,20 @@ Rules:
 
 ## 2. Friction Log (newest first)
 
+### 2026-12-19: Ollama pull fails while the tray app owns the instance
+- **Observed:** `ollama pull qwen2.5:3b` printed "Warning: could not connect to a running Ollama instance" and then "Error: timed out waiting for server to start" (eventloop.go: "existing instance found, exiting").
+- **Cost:** about 20 minutes across three attempts (a foreground run died at the shell timeout; a detached retry hit the same server error)
+- **Root cause:** The Windows installer starts "ollama app.exe" (the tray app), and a CLI-spawned instance exits because it thinks an instance already exists, while no actual `ollama serve` is listening on 11434.
+- **Fix:** Kill "ollama app.exe" and any ollama.exe, start `ollama serve` explicitly (detached), verify with `ollama list`, then pull.
+- **Status:** fixed (documented here; KIMI.md IX records the serve requirement)
+
+### 2026-12-19: Docker CLI breaks on credential helper PATH
+- **Observed:** `docker run --rm hello-world` failed with: `error getting credentials - err: exec: "docker-credential-desktop": executable file not found in %PATH%`
+- **Cost:** under 15 minutes
+- **Root cause:** Agent shells do not inherit the Docker Desktop PATH entries; the CLI resolves the credential helper from PATH, and the helper lives in `C:\Program Files\Docker\Docker\resources\bin`.
+- **Fix:** Prepend that bin directory to PATH in agent shells. Recorded in KIMI.md IX.
+- **Status:** fixed (workaround documented)
+
 ### 2026-12-19: cargo invisible in agent shells despite a full install
 - **Observed:** `cargo: command not found` in Git Bash during the toolchain check, on a machine where Rust is fully installed.
 - **Cost:** under 15 minutes (caught early by checking absolute paths first)
@@ -40,8 +54,8 @@ Rules:
 - **Observed:** `where docker` and `where ollama` both return nothing; the compose testbed and the Tier 2 attacker loop cannot run yet.
 - **Cost:** under 15 minutes (discovery, not debugging)
 - **Root cause:** Neither tool was ever installed on this machine. Both are free, but installs need an owner decision.
-- **Fix:** Recorded as blockers in PROGRESS.md section 7 and in the ROADMAP sprint table (owner decision items). M0 scope was confirmed to not need either one.
-- **Status:** open (awaiting owner decision)
+- **Fix:** Owner approved both installs the same day; see the two entries above for what the installs themselves surfaced. Recorded here because the discovery shaped the M0 scope decision.
+- **Status:** fixed (both installed and verified 2026-12-19)
 
 ---
 
@@ -49,6 +63,8 @@ Rules:
 
 | Date | Area (tool/SDK/OS) | Cost | One-line fix |
 |------|--------------------|------|--------------|
+| 2026-12-19 | Ollama on Windows | ~20 min | start `ollama serve` explicitly before pulls; tray app is not the server |
+| 2026-12-19 | Docker Desktop CLI | <15 min | prepend the resources\bin dir to PATH so docker-credential-desktop resolves |
 | 2026-12-19 | Rust toolchain on Windows | <15 min | absolute-path cargo calls, path recorded in KIMI.md |
 | 2026-12-19 | Docker / Ollama presence | <15 min | recorded as owner-decision blockers; M0 scope adjusted |
 
