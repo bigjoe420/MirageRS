@@ -133,6 +133,11 @@ dependencies = [
 [[package]]
 name = "mirage-cli"
 version = "0.1.0"
+dependencies = [
+ "mirage-core",
+ "mirage-server",
+ "serde_json",
+]
 
 [[package]]
 name = "mirage-core"

@@ -19,8 +19,7 @@ with per-session sequence numbers and checksums. A scripted client
 (`tools/tier1-smoke.sh`) drives the full descent and passes. Sessions
 replayed with the same seed produce byte-identical transcripts.
 
-Still honest stubs: `mirage-cli --simulate` (the no-setup demo replay)
-and the Tier 2 attacker harness, both landing in the next milestones.
+Still an honest stub: the Tier 2 attacker harness (M1).
 The design contract lives in [docs/CONCEPT.md](docs/CONCEPT.md). Nothing
 in this repository attacks back: MirageRS is strictly passive deception
 inside your own boundary.
@@ -32,13 +31,14 @@ Tools on Windows.
 
 ```bash
 cargo build --workspace
-bash tools/tier1-smoke.sh ./target/debug/mirage-server
-```
 
-The smoke script pipes hardcoded JSON-RPC frames through the server:
-initialize, list the entry tools, walk the unlock chain
-(read_runbook, then query_credential_helper, then read_internal_vault),
-and check the transcript for the canary payload. It exits 0 on success.
+# Scripted end-to-end acceptance: drives the decoy server over stdio
+# through the unlock chain to the canary payload.
+bash tools/tier1-smoke.sh ./target/debug/mirage-server
+
+# No-setup demo: the same descent, rendered from the event log.
+./target/debug/mirage-cli --simulate
+```
 
 Useful environment overrides (see `.env.example` for the full list):
 `MIRAGE_SEED` picks the session seed, `MIRAGE_DB` sets the event log

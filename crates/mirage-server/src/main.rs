@@ -3,16 +3,12 @@
 //! event log for every session. Streamable HTTP lands in a later
 //! milestone; asking for it here fails honestly.
 
-mod rpc;
-mod session;
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use mirage_core::persona::PersonaFile;
 use mirage_core::store::EventStore;
-
-use session::Session;
+use mirage_server::session::Session;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Transport {

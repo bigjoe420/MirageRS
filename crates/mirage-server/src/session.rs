@@ -121,6 +121,13 @@ impl Session {
         &self.session_id
     }
 
+    /// The recorded history of this session, checksum-verified. Lets
+    /// operator tools (mirage-cli --simulate, the M1 TUI) render what
+    /// happened without owning the store.
+    pub fn event_log(&self) -> Result<Vec<mirage_core::Event>, String> {
+        self.store.session_events(&self.session_id).map_err(|e| e.to_string())
+    }
+
     /// Handle one newline-delimited JSON-RPC frame. Returns the lines to
     /// write back to the client: the response (for requests) followed by
     /// any notifications. Empty input lines are ignored.

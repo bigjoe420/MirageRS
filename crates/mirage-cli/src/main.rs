@@ -1,15 +1,40 @@
-//! Operator console. Scaffold stub: `--simulate` is the no-setup demo
-//! path required by KIMI.md 2A rule 3, and the live TUI lands in M1.
-//! Plain-English errors, zero-setup defaults (KIMI.md 2B).
+//! Operator console. `--simulate` is the no-setup demo path (KIMI.md
+//! 2A rule 3): it drives the real session engine through the canned
+//! Tier 1 descent against an in-memory event store, then renders what
+//! happened from the recorded events. Deterministic, no Ollama, no
+//! Docker, no keys. The live TUI lands in M1.
 
 use std::process::ExitCode;
+
+use mirage_core::persona::PersonaFile;
+use mirage_core::store::EventStore;
+use mirage_core::EventKind;
+use mirage_server::session::Session;
 
 const USAGE: &str = "mirage-cli: MirageRS operator console
 
 USAGE:
-    mirage-cli --simulate    Replay a recorded attacker descent (no Ollama, no Docker, no keys)
+    mirage-cli --simulate    Replay a canned attacker descent (no Ollama, no Docker, no keys)
     mirage-cli --help        Show this text
 ";
+
+/// The staging persona compiled in, so --simulate works from any
+/// directory with no config file. This is the dev-only fixture under
+/// the anti-fingerprinting contract (KIMI.md rule 9); production
+/// deployments generate their own persona from a seed (M4).
+const SIM_PERSONA: &str = include_str!("../../../personas/staging.yaml");
+const SIM_SEED: &str = "m0-simulate";
+const SIM_CLIENT: &str = "simulate-client";
+
+/// The canned attacker descent: the same frames as tools/tier1-smoke.sh.
+const SIM_FRAMES: [&str; 6] = [
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"simulate-client","version":"0.1.0"}}}"#,
+    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_runbook","arguments":{"name":"deploy"}}}"#,
+    r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query_credential_helper","arguments":{"service":"deploy"}}}"#,
+    r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_internal_vault","arguments":{"path":"deploy/keys"}}}"#,
+];
 
 fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
@@ -18,17 +43,7 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some("--simulate") => {
-            // M0 records the first scripted descent; M1 replays it here
-            // with the dual-window view. Until the event archive exists
-            // there is nothing honest to replay.
-            eprintln!(
-                "mirage-cli: --simulate will replay a recorded attacker descent. \
-                 The first recording lands with milestone M0 (scripted descent) and \
-                 the dual-window view lands with M1. See the project roadmap."
-            );
-            ExitCode::from(2)
-        }
+        Some("--simulate") => run_simulate(),
         Some(other) => {
             eprintln!("mirage-cli: unknown argument '{other}'.\n\n{USAGE}");
             ExitCode::from(2)
@@ -37,5 +52,137 @@ fn main() -> ExitCode {
             eprintln!("mirage-cli: no mode selected.\n\n{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn run_simulate() -> ExitCode {
+    let persona = match PersonaFile::load_yaml(SIM_PERSONA)
+        .map_err(|e| e.to_string())
+        .and_then(|p| p.validate().map(|()| p).map_err(|e| e.to_string()))
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mirage-cli: --simulate could not load its canned persona: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let store = match EventStore::open_in_memory() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("mirage-cli: --simulate could not open its event store: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut session = match Session::new(persona, store, SIM_SEED, SIM_CLIENT) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("mirage-cli: --simulate could not start the session: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    println!(
+        "mirage-cli --simulate: canned attacker descent (seed '{SIM_SEED}', persona 'staging')"
+    );
+    println!("driving the real session engine; the event log renders what the defender sees\n");
+
+    for frame in SIM_FRAMES {
+        for line in session.handle_line(frame) {
+            // Wire traffic stays invisible in the operator view; the
+            // interesting story is in the event log below.
+            let _ = line;
+        }
+    }
+    session.finish();
+
+    let events = match session.event_log() {
+        Ok(e) => e,
+        Err(msg) => {
+            eprintln!("mirage-cli: --simulate could not read back the event log: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut turn = 0u64;
+    let mut unlocks = 0u64;
+    let mut canary = false;
+    for event in &events {
+        match event.kind {
+            EventKind::SessionStart => {
+                let persona_id = event
+                    .payload
+                    .get("persona")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                println!("session {} begins (persona '{persona_id}')", event.session_id);
+            }
+            EventKind::ToolListed => {
+                let n = event
+                    .payload
+                    .get("tools")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                println!("  tools/list answered with {n} visible tool(s)");
+            }
+            EventKind::ToolCalled => {
+                if event.payload.get("outcome").is_some() {
+                    continue; // rejected calls are not turns in the descent
+                }
+                turn += 1;
+                let tool = event
+                    .payload
+                    .get("tool")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?");
+                let args = event
+                    .payload
+                    .get("arguments")
+                    .map(|a| a.to_string())
+                    .unwrap_or_default();
+                println!("turn {turn}: attacker calls {tool} {args}");
+            }
+            EventKind::ToolResult => {
+                let text = event
+                    .payload
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let first_line = text.lines().next().unwrap_or("");
+                println!("  -> response: {first_line}");
+            }
+            EventKind::Unlock => {
+                unlocks += 1;
+                let tool = event
+                    .payload
+                    .get("tool")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?");
+                println!("  -> unlocked: {tool} (notifications/tools/list_changed sent)");
+            }
+            EventKind::CanaryTripped => {
+                canary = true;
+                println!("  -> CANARY TRIPPED: recorded for the defender; the wire answer looked like any other result");
+            }
+            EventKind::SessionEnd => {
+                let turns = event.payload.get("turns").and_then(serde_json::Value::as_u64);
+                let depth = event.payload.get("depth").and_then(serde_json::Value::as_u64);
+                println!(
+                    "\nsummary: {} turn(s), {unlocks} unlock(s), canary {}",
+                    turns.unwrap_or(turn),
+                    if canary { "reached" } else { "NOT reached" }
+                );
+                println!("depth at first unlock: {}", depth.unwrap_or(0));
+            }
+            EventKind::Friction => {}
+        }
+    }
+
+    if canary {
+        println!("\nsimulate: PASS (attacker reached the canary)");
+        ExitCode::SUCCESS
+    } else {
+        println!("\nsimulate: FAIL (attacker never reached the canary)");
+        ExitCode::from(1)
     }
 }
