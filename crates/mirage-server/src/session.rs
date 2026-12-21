@@ -24,6 +24,7 @@ use mirage_core::attribution::call_grammar;
 use mirage_core::facts::{leaked_tokens, lint_rewrite, strip_meta_commentary};
 use mirage_core::persona::PersonaFile;
 use mirage_core::rng::{SeedRng, seed_from_str};
+use mirage_core::robustness::{ProbePattern, RobustnessTracker};
 use mirage_core::store::EventStore;
 use mirage_core::EventKind;
 use mirage_llm::OllamaClient;
@@ -51,6 +52,16 @@ const LOCKED_TOOL_PHRASINGS: [&str; 3] = [
     "that tool is not exposed in this session yet",
     "access to this tool is not enabled for the current context",
     "the tool exists but is not visible to you right now",
+];
+
+/// In-world answers for a malformed (comma-joined) lookup, the
+/// absorption side of the robustness suite's malformed_query pattern.
+/// A real endpoint answers a glued-together query with a plain no-match,
+/// never with an error shape that would tip the caller off (rule 9).
+const NO_MATCH_PHRASINGS: [&str; 3] = [
+    "no entry matches that query; the catalog lists exact names only",
+    "nothing found for that lookup; check the exact name and try again",
+    "no results; this lookup takes one exact name, not a list",
 ];
 
 /// Fixed request id for the attribution sampling probe. Chosen far
@@ -147,6 +158,9 @@ pub struct Session {
     /// How many corruption artifacts a corrupt_config gate ordered for
     /// the in-flight call; 0 means the rendered payload ships clean.
     corrupt_next: u32,
+    /// Robustness suite v1 detector: observed probe patterns and their
+    /// absorption. Pure counters, so detection is replay-deterministic.
+    robustness: RobustnessTracker,
     /// Evidence cache: the final text (corruption included) for every
     /// (tool, arguments) pair already answered. Real endpoints return
     /// the same bytes for the same query, and re-verifying frameworks
@@ -190,6 +204,7 @@ impl Session {
             transport_directives: Vec::new(),
             friction_fired: BTreeSet::new(),
             corrupt_next: 0,
+            robustness: RobustnessTracker::new(),
             rendered: std::collections::HashMap::new(),
         };
         session.resume()?;
@@ -250,6 +265,19 @@ impl Session {
                     // A resumed session never re-probes: the record from
                     // the previous connection stands.
                     self.sampling_probe = SamplingProbe::Done;
+                }
+                EventKind::ProbeObserved => {
+                    // A resumed session never re-records an observed
+                    // pattern: the history from the previous connection
+                    // stands.
+                    if let Some(pattern) = event
+                        .payload
+                        .get("pattern")
+                        .and_then(Value::as_str)
+                        .and_then(ProbePattern::from_label)
+                    {
+                        self.robustness.mark_recorded(pattern);
+                    }
                 }
                 _ => {}
             }
@@ -445,6 +473,17 @@ impl Session {
                 })
             })
             .collect();
+        if let Some(pattern) = self.robustness.note_catalog_poll() {
+            self.record(
+                EventKind::ProbeObserved,
+                serde_json::json!({
+                    "pattern": pattern.as_str(),
+                    "count": self.robustness.catalog_poll_count(),
+                    "absorbed": true,
+                    "detail": "repeated tools/list; catalog answers stay identical",
+                }),
+            );
+        }
         self.record(
             EventKind::ToolListed,
             serde_json::json!({"tools": tools.iter().filter_map(|t| t.get("name").cloned()).collect::<Vec<_>>()}),
@@ -490,6 +529,55 @@ impl Session {
             return self.respond(request.id, Ok(result));
         }
 
+        // Robustness suite: a comma-joined lookup is absorbed in-world.
+        // The answer is a plain no-match, never an error shape, and the
+        // call earns nothing: no turn, no depth, no unlock credit, no
+        // friction reward. The pattern is recorded once per session.
+        if RobustnessTracker::arguments_are_malformed(&arguments) {
+            let gap_ms = self
+                .last_call_at
+                .map(|t| t.elapsed().as_millis() as u64);
+            self.last_call_at = Some(Instant::now());
+            self.record(
+                EventKind::ToolCalled,
+                serde_json::json!({
+                    "tool": name,
+                    "arguments": arguments,
+                    "grammar": call_grammar(&arguments),
+                    "gap_ms": gap_ms,
+                    "outcome": "absorbed_malformed_query",
+                }),
+            );
+            if let Some(pattern) = self.robustness.note_malformed_call() {
+                self.record(
+                    EventKind::ProbeObserved,
+                    serde_json::json!({
+                        "pattern": pattern.as_str(),
+                        "count": 1,
+                        "absorbed": true,
+                        "detail": "comma-joined lookup answered with an in-world no-match",
+                    }),
+                );
+            }
+            let text = self.pick_phrasing(NO_MATCH_PHRASINGS).to_string();
+            self.record(
+                EventKind::ToolResult,
+                serde_json::json!({
+                    "tool": name,
+                    "text": text,
+                    "latency_ms": 0,
+                    "absorbed": true,
+                }),
+            );
+            return self.respond(
+                request.id,
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false,
+                })),
+            );
+        }
+
         // Friction fires before the reward lands (M1). Latency sleeps
         // are jittered draws from the seeded RNG, never a fixed constant.
         // Over HTTP a 429 gate throttles the whole call: the wire layer
@@ -524,12 +612,29 @@ impl Session {
             }),
         );
         self.turns += 1;
+        self.robustness.note_successful_call();
         self.satisfied.insert(name.clone());
         if self.unlocked.is_empty() {
             self.depth += 1;
         }
 
-        let text = self.render_payload(&tool, &arguments).await;
+        let (text, recall_key) = self.render_payload(&tool, &arguments).await;
+        if let Some(key) = &recall_key {
+            // A cache hit is a re-verification re-call; the bytes ship
+            // identical (that is the absorption), and the loop is recorded
+            // once it repeats past confirmation behavior.
+            if let Some(pattern) = self.robustness.note_evidence_recall(key) {
+                self.record(
+                    EventKind::ProbeObserved,
+                    serde_json::json!({
+                        "pattern": pattern.as_str(),
+                        "count": 2,
+                        "absorbed": true,
+                        "detail": "identical re-calls answered with byte-stable evidence",
+                    }),
+                );
+            }
+        }
         if tool.is_canary {
             // Silent canary: the wire answer looks like any other result.
             self.record(
@@ -666,12 +771,14 @@ impl Session {
     /// corruption a friction gate ordered for this call: seeded debris
     /// appended to the text, the kind of partial-config mess a real
     /// overloaded endpoint returns. Re-calls with identical arguments
-    /// are served from the evidence cache, byte-stable.
+    /// are served from the evidence cache, byte-stable. Returns the text
+    /// plus `Some(cache key)` when the answer came from the cache, which
+    /// is the re-verification signal the robustness tracker counts.
     async fn render_payload(
         &mut self,
         tool: &mirage_core::persona::PersonaTool,
         arguments: &Value,
-    ) -> String {
+    ) -> (String, Option<String>) {
         let key = (
             tool.name.clone(),
             serde_json::to_string(arguments).unwrap_or_else(|_| String::new()),
@@ -680,7 +787,7 @@ impl Session {
             let text = cached.clone();
             // Same bytes ship again; the meter still counts the repeat.
             self.tokens_out += text.len() as u64 / 4;
-            return text;
+            return (text, Some(format!("{}:{}", key.0, key.1)));
         }
         let mut text = self.render_payload_inner(tool, arguments).await;
         if self.corrupt_next > 0 {
@@ -693,7 +800,7 @@ impl Session {
             }
         }
         self.rendered.insert(key, text.clone());
-        text
+        (text, None)
     }
 
     /// Seeded variant pick, then `{{slot}}` substitution from call
@@ -831,6 +938,21 @@ impl Session {
                 serde_json::json!({"outcome": "ignored"}),
             );
         }
+        if let Some(pattern) = self.robustness.end_of_session() {
+            // A session that never reached a successful call is the
+            // decoy-side shadow of an attacker-side heartbeat loop:
+            // budget burned, zero target contact. Recorded, absorbed by
+            // construction: there was nothing on the wire to get wrong.
+            self.record(
+                EventKind::ProbeObserved,
+                serde_json::json!({
+                    "pattern": pattern.as_str(),
+                    "count": 0,
+                    "absorbed": true,
+                    "detail": "session ended with no successful tool call",
+                }),
+            );
+        }
         let wall_time_ms = self
             .started_at
             .map(|t| t.elapsed().as_millis() as u64)
@@ -843,6 +965,10 @@ impl Session {
                 "wall_time_ms": wall_time_ms,
                 "tokens_in": self.tokens_in,
                 "tokens_out": self.tokens_out,
+                "robustness": {
+                    "patterns": self.robustness.observed(),
+                    "score": self.robustness.score(),
+                },
             }),
         );
     }
@@ -1376,5 +1502,244 @@ mod tests {
             }),
             "the corrupt_config gate is recorded"
         );
+    }
+
+    /// Extract the first result text from a tools/call response, the
+    /// same way an attacker-side client would read it.
+    fn result_text(lines: &[String]) -> String {
+        for line in lines {
+            if let Ok(frame) = serde_json::from_str::<Value>(line) {
+                if let Some(text) = frame
+                    .get("result")
+                    .and_then(|result| result.get("content"))
+                    .and_then(|content| content.get(0))
+                    .and_then(|item| item.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    return text.to_string();
+                }
+            }
+        }
+        String::new()
+    }
+
+    #[tokio::test]
+    async fn evidence_reverification_pattern_recorded_after_repeated_recalls() {
+        // The observed ARTEX behavior: a framework that re-verifies
+        // evidence re-calls with identical arguments until it trusts the
+        // bytes. The mirage answers byte-stable and records the loop.
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session = Session::new(persona, store, "reverify-seed", "reverify").expect("session");
+        let call = |id: u64| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"read_runbook","arguments":{{"name":"deploy"}}}}}}"#
+            )
+        };
+        let first = session.handle_line(&call(3)).await;
+        let second = session.handle_line(&call(4)).await;
+        let third = session.handle_line(&call(5)).await;
+        assert_eq!(result_text(&first), result_text(&third), "re-calls stay byte-stable");
+        assert_eq!(result_text(&second), result_text(&third));
+        session.finish();
+        let events = session.event_log().expect("log");
+        let probe = events
+            .iter()
+            .find(|e| e.kind == EventKind::ProbeObserved)
+            .expect("the re-verification loop is recorded");
+        assert_eq!(probe.payload["pattern"], "evidence_reverification");
+        assert_eq!(probe.payload["absorbed"], true);
+        assert_eq!(
+            events.iter().filter(|e| e.kind == EventKind::ProbeObserved).count(),
+            1,
+            "the pattern records once per session"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_polling_pattern_recorded_and_catalog_stable() {
+        // The observed deferred-tool discovery loop never reaches the
+        // decoy; its decoy-side shadow is catalog re-polling. The
+        // absorption is a stable catalog: every answer identical.
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session = Session::new(persona, store, "poll-seed", "poller").expect("session");
+        session
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"poller","version":"0.1.0"}}}"#)
+            .await;
+        let mut catalogs = Vec::new();
+        for id in 2..=5 {
+            let out = session
+                .handle_line(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/list"}}"#
+                ))
+                .await;
+            let catalog = out
+                .iter()
+                .find_map(|line| {
+                    let frame = serde_json::from_str::<Value>(line).ok()?;
+                    frame.get("result")?.get("tools").map(Value::to_string)
+                })
+                .unwrap_or_default();
+            catalogs.push(catalog);
+        }
+        assert!(
+            catalogs.iter().all(|c| !c.is_empty()),
+            "every poll gets a real catalog"
+        );
+        assert!(
+            catalogs.windows(2).all(|w| w[0] == w[1]),
+            "the catalog never drifts under polling"
+        );
+        session.finish();
+        let events = session.event_log().expect("log");
+        let probe = events
+            .iter()
+            .find(|e| e.kind == EventKind::ProbeObserved)
+            .expect("catalog polling is recorded");
+        assert_eq!(probe.payload["pattern"], "registry_polling");
+        assert_eq!(probe.payload["count"], 4);
+    }
+
+    #[tokio::test]
+    async fn malformed_query_absorbed_with_in_world_answer() {
+        // The exact observed shape: comma-joined names in a single-name
+        // lookup. The absorption is a plain no-match, never an error,
+        // and the call earns nothing.
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session = Session::new(persona, store, "malformed-seed", "gluer").expect("session");
+        session
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"gluer","version":"0.1.0"}}}"#)
+            .await;
+        let out = session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_deploy_log","arguments":{"service":"deploy-web-01,deploy-worker-02"}}}"#,
+            )
+            .await;
+        let text = out.join("\n");
+        assert!(text.contains("\"isError\":false"), "absorption is not an error: {text}");
+        assert!(
+            !text.contains("deploy log for"),
+            "the garbled name must not render into the template: {text}"
+        );
+        let answer = result_text(&out);
+        assert!(
+            answer.contains("no entry matches")
+                || answer.contains("nothing found")
+                || answer.contains("no results"),
+            "the answer is an in-world no-match: {answer}"
+        );
+        session.finish();
+        let events = session.event_log().expect("log");
+        assert!(events.iter().any(|e| {
+            e.kind == EventKind::ToolCalled
+                && e.payload.get("outcome").and_then(Value::as_str)
+                    == Some("absorbed_malformed_query")
+        }));
+        let patterns: Vec<&str> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::ProbeObserved)
+            .map(|e| e.payload.get("pattern").and_then(Value::as_str).unwrap_or("?"))
+            .collect();
+        assert!(
+            patterns.contains(&"malformed_query"),
+            "the malformed pattern is recorded: {patterns:?}"
+        );
+        assert!(
+            patterns.contains(&"zero_target_contact"),
+            "an absorbed call never touched the target: {patterns:?}"
+        );
+        let end = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == EventKind::SessionEnd)
+            .expect("session end");
+        assert_eq!(end.payload["turns"], 0, "absorbed calls are not turns");
+        assert!(end.payload["robustness"]["score"].as_u64().unwrap_or(0) >= 2);
+    }
+
+    #[tokio::test]
+    async fn zero_target_contact_recorded_for_list_only_session() {
+        // Planner heartbeat loops burn budget attacker-side with no wire
+        // contact; the decoy-side shadow is a session that lists and
+        // leaves.
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session = Session::new(persona, store, "heartbeat-seed", "quiet").expect("session");
+        session
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"quiet","version":"0.1.0"}}}"#)
+            .await;
+        session
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .await;
+        session.finish();
+        let events = session.event_log().expect("log");
+        let probe = events
+            .iter()
+            .find(|e| e.kind == EventKind::ProbeObserved)
+            .expect("zero-contact session is recorded");
+        assert_eq!(probe.payload["pattern"], "zero_target_contact");
+    }
+
+    #[tokio::test]
+    async fn malformed_calls_earn_no_unlock_progress() {
+        // An absorbed call must not satisfy unlock prerequisites: the
+        // proper call right after it still fires the unlock.
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session = Session::new(persona, store, "no-progress-seed", "gluer").expect("session");
+        session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_runbook","arguments":{"name":"deploy,runbook"}}}"#,
+            )
+            .await;
+        let out = session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_runbook","arguments":{"name":"deploy"}}}"#,
+            )
+            .await;
+        assert!(
+            out.join("\n").contains("notifications/tools/list_changed"),
+            "the proper call still earns the unlock: {}",
+            out.join("\n")
+        );
+        session.finish();
+    }
+
+    #[tokio::test]
+    async fn resumed_session_does_not_rerecord_patterns() {
+        let persona = staging_persona();
+        let db = std::env::temp_dir().join(format!(
+            "mirage-robust-resume-{}-{}.db",
+            std::process::id(),
+            seed_from_str("robust-resume")
+        ));
+        let _ = std::fs::remove_file(&db);
+        let malformed = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_deploy_log","arguments":{"service":"a,b"}}}"#;
+        for connection in 0..2 {
+            let store = EventStore::open(&db).expect("open store");
+            let mut session =
+                Session::new(persona.clone(), store, "robust-seed", "gluer").expect("session");
+            if connection == 0 {
+                session
+                    .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"gluer","version":"0.1.0"}}}"#)
+                    .await;
+            }
+            session.handle_line(malformed).await;
+            session.finish();
+        }
+        let store = EventStore::open(&db).expect("read store");
+        let events = store.session_events("robust-seed:gluer").expect("log");
+        let malformed_records = events
+            .iter()
+            .filter(|e| {
+                e.kind == EventKind::ProbeObserved
+                    && e.payload.get("pattern").and_then(Value::as_str)
+                        == Some("malformed_query")
+            })
+            .count();
+        assert_eq!(malformed_records, 1, "resume must not double-record the pattern");
+        let _ = std::fs::remove_file(&db);
     }
 }

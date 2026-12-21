@@ -226,6 +226,14 @@ async fn run_simulate() -> ExitCode {    let persona = match PersonaFile::load_y
                     .unwrap_or("unknown");
                 println!("  -> sampling probe: {outcome}");
             }
+            EventKind::ProbeObserved => {
+                let pattern = event
+                    .payload
+                    .get("pattern")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                println!("  -> probe absorbed: {pattern} (wire answer unchanged)");
+            }
         }
     }
 

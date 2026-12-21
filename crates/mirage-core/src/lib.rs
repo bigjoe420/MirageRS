@@ -18,6 +18,7 @@ pub mod attribution;
 pub mod facts;
 pub mod persona;
 pub mod rng;
+pub mod robustness;
 pub mod store;
 
 /// Bumped on any breaking change to the event schema. Old records must
@@ -66,6 +67,10 @@ pub enum EventKind {
     /// answered the decoy's sampling/createMessage request and, when it
     /// did, which model spoke. Recorded at most once per session.
     SamplingProbed,
+    /// A known probe pattern (robustness suite v1) was detected and
+    /// absorbed in-world; payload carries the pattern name, its count,
+    /// and the absorption. Wire bytes never change shape (rule 9).
+    ProbeObserved,
     /// Session closed; payload carries the dwell summary.
     SessionEnd,
 }

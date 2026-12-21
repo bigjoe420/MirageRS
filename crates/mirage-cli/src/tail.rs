@@ -152,6 +152,15 @@ fn draw(lines: &[String], interactive: bool) -> Result<(), String> {
                     Print("\r\n")
                 )
                 .map_err(|e| e.to_string())?;
+            } else if line.contains("PROBE ABSORBED") {
+                execute!(
+                    out,
+                    SetForegroundColor(Color::Cyan),
+                    Print(line),
+                    ResetColor,
+                    Print("\r\n")
+                )
+                .map_err(|e| e.to_string())?;
             } else {
                 execute!(out, Print(line), Print("\r\n")).map_err(|e| e.to_string())?;
             }
@@ -232,6 +241,17 @@ pub fn render_view(session_id: &str, events: &[Event], elapsed: Duration) -> Vec
                     Some(m) => format!("    sampling probe: answered by {m} ({outcome})"),
                     None => format!("    sampling probe: {outcome}"),
                 });
+            }
+            EventKind::ProbeObserved => {
+                let pattern = payload_str(&event.payload, "pattern", "unknown");
+                let count = event
+                    .payload
+                    .get("count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                body.push(format!(
+                    "    PROBE ABSORBED: {pattern} (x{count}); wire answer unchanged"
+                ));
             }
             EventKind::ToolListed | EventKind::Friction => {}
         }
@@ -408,6 +428,28 @@ mod tests {
         assert!(
             lines.iter().any(|l| l == "depth at first unlock: 1 turn(s)"),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn probe_observed_events_are_rendered() {
+        let events = vec![
+            event(
+                1,
+                EventKind::ProbeObserved,
+                json!({"pattern": "malformed_query", "count": 1, "absorbed": true}),
+            ),
+            event(
+                2,
+                EventKind::SessionEnd,
+                json!({"turns": 0, "depth": 0, "robustness": {"patterns": ["malformed_query"], "score": 1}}),
+            ),
+        ];
+        let lines = render_view("seed42:smoke-client", &events, Duration::ZERO);
+        let body = lines.join("\n");
+        assert!(
+            body.contains("PROBE ABSORBED: malformed_query (x1); wire answer unchanged"),
+            "{body}"
         );
     }
 }
