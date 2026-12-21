@@ -118,6 +118,12 @@ impl EventStore {
     }
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
+        // The HTTP transport opens one connection per wire session, so
+        // several connections can write the same log file concurrently.
+        // A short busy timeout turns a transient writer collision into a
+        // brief wait instead of an immediate SQLITE_BUSY error.
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(sqlite_err)?;
         conn.execute_batch(SCHEMA).map_err(sqlite_err)?;
         Ok(EventStore { conn })
     }

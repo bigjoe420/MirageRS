@@ -151,7 +151,13 @@ payloads:
           mq admin cred: mq-staging-01 / bbv-staging-mq-88c1
         [replicad] synced through 02:14 UTC, next sync in progress.
 
-# Friction curve (M1): what to inject and when, expressed as depth gates.
+# Friction curve (M1+): what to inject and when, expressed as depth
+# gates. latency_ms sleeps a jittered draw before the call answers;
+# http_429 throttles the call once (real 429 + Retry-After over HTTP,
+# recorded as deferred over stdio); corrupt_config appends seeded
+# broken-config debris to the call result. Values: milliseconds for
+# latency, seconds for the 429 Retry-After base, artifact count for
+# corrupt_config.
 friction:
   - at_depth: 1
     kind: latency_ms
@@ -159,6 +165,9 @@ friction:
   - at_depth: 2
     kind: http_429
     value: 2
+  - at_depth: 3
+    kind: corrupt_config
+    value: 1
 
 # Canary wiring (M3): callback URL comes from THINKST_CANARY_URL.
 canary:

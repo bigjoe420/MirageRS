@@ -13,13 +13,16 @@ hold the attacker, measure the hold, and learn who sent it.
 
 ## Current status
 
-Milestone M2 is code-complete: the decoy server speaks MCP over stdio,
-serves the staging persona, unlocks ghost tools down a skill chain, and
-records every event to an append-only SQLite log with per-session
-sequence numbers and checksums. On top of that: a local-LLM paraphrase
-path (opt-in via `MIRAGE_LLM_URL` + `MIRAGE_LLM_MODEL`) gated by a
-coherence linter and a world-furniture leak gate, a friction engine with
-jittered latency, dwell metrics per session, a live operator view
+Milestone M2 is code-complete: the decoy server serves the staging
+persona, unlocks ghost tools down a skill chain, and records every event
+to an append-only SQLite log with per-session sequence numbers and
+checksums. It speaks MCP over stdio and over the streamable HTTP
+transport (spec 2025-06-18) with session management, server-sent events
+for unlock notifications and the sampling probe, and real 429 +
+jittered latency + corrupted-config friction on the wire. On top of
+that: a local-LLM paraphrase path (opt-in via `MIRAGE_LLM_URL` +
+`MIRAGE_LLM_MODEL`) gated by a coherence linter and a world-furniture
+leak gate, dwell metrics per session, a live operator view
 (`mirage-cli --tail`), attribution logging (tool-call grammar, timing,
 and a capability-gated sampling probe that records the attacking model's
 name when it answers), and a Tier 2 dumb-attacker bench that writes
@@ -38,9 +41,9 @@ container did the believing.
 
 ![Tier 3 run in Docker Desktop: exited attacker container next to the live decoy](docs/screenshots/tier3-docker-run-2026-12-20.png)
 
-Still an honest stub: the HTTP transport (`mirage-server http` exits
-with a plain message), so 429-class friction is recorded but not yet
-expressed on the wire.
+Honest limits: personas are static development fixtures; the
+anti-fingerprinting procedural generator and the honeypot-detection
+robustness suite are not landed yet.
 The design contract lives in [docs/CONCEPT.md](docs/CONCEPT.md). Nothing
 in this repository attacks back: MirageRS is strictly passive deception
 inside your own boundary.
@@ -56,6 +59,10 @@ cargo build --workspace
 # Scripted end-to-end acceptance: drives the decoy server over stdio
 # through the unlock chain to the canary payload.
 bash tools/tier1-smoke.sh ./target/debug/mirage-server
+
+# The same descent over streamable HTTP: session management, a real 429
+# on the throttled call, unlock notifications over SSE.
+bash tools/tier1-http-smoke.sh ./target/debug/mirage-server
 
 # No-setup demo: the same descent, rendered from the event log.
 ./target/debug/mirage-cli --simulate
@@ -73,8 +80,10 @@ MIRAGE_DB=/path/to/mirage.db ./target/debug/mirage-cli --tail
 
 Useful environment overrides (see `.env.example` for the full list):
 `MIRAGE_SEED` picks the session seed, `MIRAGE_DB` sets the event log
-path (defaults to a file in the system temp directory), and
-`MIRAGE_PERSONA` points at a different persona YAML.
+path (defaults to a file in the system temp directory),
+`MIRAGE_PERSONA` points at a different persona YAML, and
+`MIRAGE_HTTP_BIND` sets the listen address for `mirage-server http`
+(default `127.0.0.1:9377`).
 
 ## Planned quickstart
 

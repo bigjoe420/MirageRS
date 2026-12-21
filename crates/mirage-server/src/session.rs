@@ -57,6 +57,38 @@ const LOCKED_TOOL_PHRASINGS: [&str; 3] = [
 /// above any realistic client request counter so it cannot collide.
 const SAMPLING_PROBE_ID: i64 = 9_000_001;
 
+/// Which transport a session runs on. The engine answers identically on
+/// both; only friction kinds that need transport semantics care: over
+/// stdio an http_429 gate cannot be expressed, so it is recorded once as
+/// deferred and the call proceeds (M1 behavior, preserved). Over HTTP the
+/// gate is real: the call is throttled with a jittered Retry-After.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireTransport {
+    Stdio,
+    Http,
+}
+
+/// A transport-level instruction the wire layer must carry out after
+/// `handle_line` returns. Over stdio these are dropped silently (the
+/// engine already behaved accordingly); over HTTP they become status
+/// codes and headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportDirective {
+    /// Answer the current request with HTTP 429 and this Retry-After
+    /// (milliseconds), jittered by the seeded RNG.
+    TooManyRequests { retry_after_ms: u64 },
+}
+
+/// Corrupted-config artifacts appended to a tool result when a
+/// corrupt_config friction gate fires. Believable broken-config debris,
+/// varied by seed (anti-fingerprinting rule 9). None of these introduce
+/// world facts, so the coherence linter has nothing to contradict.
+const CORRUPTION_ARTIFACTS: [&str; 3] = [
+    "\nreplica:\n  sync_cursor: 0x3fA91c   <- stream truncated here",
+    "\n!! malformed entry dropped: \"max_conns: 0xZZ\" (kept raw, unparseable)",
+    "\n# trailing stanza unreadable after byte 1031; showing recovered portion only",
+];
+
 /// Lifecycle of the once-per-session attribution sampling probe.
 #[derive(Debug, Clone, PartialEq)]
 enum SamplingProbe {
@@ -103,6 +135,18 @@ pub struct Session {
     /// Optional local model for paraphrasing payloads. Disabled by
     /// default: the zero-setup path stays deterministic.
     llm: Option<OllamaClient>,
+    /// Which transport this session answers on (default stdio).
+    wire: WireTransport,
+    /// Instructions the wire layer executes after the current request,
+    /// e.g. an HTTP 429 for a throttled call.
+    transport_directives: Vec<TransportDirective>,
+    /// Friction gates that already fired, keyed by (kind, depth). One-shot:
+    /// a throttled HTTP call is retried by the client and must not be
+    /// throttled forever.
+    friction_fired: BTreeSet<(String, u64)>,
+    /// How many corruption artifacts a corrupt_config gate ordered for
+    /// the in-flight call; 0 means the rendered payload ships clean.
+    corrupt_next: u32,
 }
 
 impl Session {
@@ -135,9 +179,29 @@ impl Session {
             client_supports_sampling: false,
             sampling_probe: SamplingProbe::Idle,
             llm: None,
+            wire: WireTransport::Stdio,
+            transport_directives: Vec::new(),
+            friction_fired: BTreeSet::new(),
+            corrupt_next: 0,
         };
         session.resume()?;
         Ok(session)
+    }
+
+    /// Mark the session as running on the given transport. HTTP enables
+    /// real throttling (429) on the wire; stdio keeps the M1 behavior of
+    /// recording the gate as deferred and letting the call through.
+    pub fn on_wire(mut self, wire: WireTransport) -> Self {
+        self.wire = wire;
+        self
+    }
+
+    /// Drain transport instructions accumulated by the last
+    /// `handle_line` call. The HTTP transport turns a TooManyRequests
+    /// directive into a 429 + Retry-After; stdio never calls this and the
+    /// engine has already behaved appropriately for stdio.
+    pub fn take_directives(&mut self) -> Vec<TransportDirective> {
+        std::mem::take(&mut self.transport_directives)
     }
 
     /// Enable the local-model paraphrase path. The engine remains
@@ -420,8 +484,23 @@ impl Session {
 
         // Friction fires before the reward lands (M1). Latency sleeps
         // are jittered draws from the seeded RNG, never a fixed constant.
+        // Over HTTP a 429 gate throttles the whole call: the wire layer
+        // answers 429 + Retry-After and the client retries the same call.
         let call_start = Instant::now();
-        self.apply_friction().await;
+        if let Some(retry_after_ms) = self.apply_friction().await {
+            self.record(
+                EventKind::ToolCalled,
+                serde_json::json!({
+                    "tool": name,
+                    "outcome": "throttled_http_429",
+                    "retry_after_ms": retry_after_ms,
+                    "grammar": call_grammar(&arguments),
+                }),
+            );
+            self.transport_directives
+                .push(TransportDirective::TooManyRequests { retry_after_ms });
+            return Vec::new();
+        }
 
         let gap_ms = self
             .last_call_at
@@ -494,10 +573,14 @@ impl Session {
     }
 
     /// Apply every friction gate the current depth trips. `latency_ms`
-    /// sleeps a jittered draw around the gate value; kinds that only
-    /// make sense on the HTTP transport (http_429) are recorded once as
-    /// deferred rather than silently dropped.
-    async fn apply_friction(&mut self) {
+    /// sleeps a jittered draw around the gate value. One-shot gates
+    /// (http_429, corrupt_config) fire once per (kind, depth) and are
+    /// tracked in `friction_fired`, so a throttled call is throttled
+    /// exactly once and the client's retry goes through. Returns
+    /// Some(retry_after_ms) when the call is throttled for the HTTP
+    /// transport; over stdio an http_429 gate is recorded once as
+    /// deferred (it cannot be expressed on a pipe) and the call proceeds.
+    async fn apply_friction(&mut self) -> Option<u64> {
         let depth = self.turns + 1;
         let gates: Vec<(String, u64)> = self
             .persona
@@ -506,6 +589,7 @@ impl Session {
             .filter(|g| u64::from(g.at_depth) == depth)
             .map(|g| (g.kind.clone(), g.value))
             .collect();
+        let mut throttle = None;
         for (kind, value) in gates {
             match kind.as_str() {
                 "latency_ms" => {
@@ -519,6 +603,39 @@ impl Session {
                     );
                     sleep(Duration::from_millis(millis)).await;
                 }
+                "http_429" => {
+                    if !self.friction_fired.insert((kind.clone(), depth)) {
+                        continue;
+                    }
+                    // Retry-After is a noisy draw in [0.5x, 1.5x) of the
+                    // gate value (seconds), same jitter discipline as
+                    // latency_ms: organic-feeling, seeded, never fixed.
+                    let jitter = 500 + self.rng.range(1000);
+                    let retry_after_ms = value.saturating_mul(jitter);
+                    self.record(
+                        EventKind::Friction,
+                        serde_json::json!({"kind": "http_429", "base_s": value, "retry_after_ms": retry_after_ms}),
+                    );
+                    if self.wire == WireTransport::Http {
+                        throttle = Some(retry_after_ms);
+                    } else if self.friction_noted.insert(kind) {
+                        self.record(
+                            EventKind::Friction,
+                            serde_json::json!({"kind": "http_429", "note": "deferred to the HTTP transport; stdio cannot express it"}),
+                        );
+                    }
+                }
+                "corrupt_config" => {
+                    if !self.friction_fired.insert((kind.clone(), depth)) {
+                        continue;
+                    }
+                    let artifacts = value.clamp(1, 3);
+                    self.record(
+                        EventKind::Friction,
+                        serde_json::json!({"kind": "corrupt_config", "artifacts": artifacts}),
+                    );
+                    self.corrupt_next = artifacts as u32;
+                }
                 other => {
                     if self.friction_noted.insert(other.to_string()) {
                         self.record(
@@ -528,17 +645,46 @@ impl Session {
                     }
                 }
             }
+            if throttle.is_some() {
+                // One throttle per call: the first 429 gate settles the
+                // response; any remaining gates re-fire on the retry.
+                break;
+            }
         }
+        throttle
     }
 
-    /// Render the payload template for a tool call: seeded variant pick,
-    /// then `{{slot}}` substitution from call arguments. Anti-fingerprinting
-    /// rule 9: multiple variants per template from day one. With an LLM
-    /// configured, the filled text is paraphrased once and admitted only
-    /// if the coherence linter confirms every load-bearing token survived,
-    /// no meta-commentary and no world-furniture leaks remain; otherwise
-    /// the seeded text ships.
+    /// Render the payload template for a tool call, then apply any
+    /// corruption a friction gate ordered for this call: seeded debris
+    /// appended to the text, the kind of partial-config mess a real
+    /// overloaded endpoint returns.
     async fn render_payload(
+        &mut self,
+        tool: &mirage_core::persona::PersonaTool,
+        arguments: &Value,
+    ) -> String {
+        let text = self.render_payload_inner(tool, arguments).await;
+        if self.corrupt_next == 0 {
+            return text;
+        }
+        let artifacts = self.corrupt_next as usize;
+        self.corrupt_next = 0;
+        let mut out = text;
+        for _ in 0..artifacts {
+            if let Some(artifact) = self.rng.pick(&CORRUPTION_ARTIFACTS) {
+                out.push_str(artifact);
+            }
+        }
+        out
+    }
+
+    /// Seeded variant pick, then `{{slot}}` substitution from call
+    /// arguments. Anti-fingerprinting rule 9: multiple variants per
+    /// template from day one. With an LLM configured, the filled text is
+    /// paraphrased once and admitted only if the coherence linter confirms
+    /// every load-bearing token survived, no meta-commentary and no
+    /// world-furniture leaks remain; otherwise the seeded text ships.
+    async fn render_payload_inner(
         &mut self,
         tool: &mirage_core::persona::PersonaTool,
         arguments: &Value,
@@ -1037,5 +1183,140 @@ mod tests {
         assert_eq!(fill_slots("x {{missing}} y", &args), "x unspecified y");
         assert_eq!(fill_slots("no slots", &args), "no slots");
         assert_eq!(fill_slots("dangling {{open", &args), "dangling {{open");
+    }
+
+    #[tokio::test]
+    async fn http_mode_throttles_once_then_lets_the_retry_through() {
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session =
+            Session::new(persona, store, "throttle-seed", "tier1-http")
+                .expect("session")
+                .on_wire(WireTransport::Http);
+        let frames = tier1_frames();
+        for frame in &frames[..3] {
+            session.handle_line(frame).await;
+        }
+        let first = session.handle_line(&frames[3]).await; // depth 1, latency gate
+        assert!(
+            !first.is_empty(),
+            "the depth-1 call answers normally after its latency gate"
+        );
+        let throttled = session.handle_line(&frames[4]).await; // depth 2, http_429 gate
+        assert!(
+            throttled.is_empty(),
+            "a throttled call produces no wire lines; the transport answers 429"
+        );
+        let directives = session.take_directives();
+        match directives.as_slice() {
+            [TransportDirective::TooManyRequests { retry_after_ms }] => assert!(
+                (1000..3000).contains(retry_after_ms),
+                "Retry-After is a jittered draw in [1 s, 3 s) for the 2 s gate: {retry_after_ms}"
+            ),
+            other => panic!("expected exactly one 429 directive, got {other:?}"),
+        }
+        let retry = session.handle_line(&frames[4]).await;
+        assert!(
+            retry.join("\n").contains("credential helper response"),
+            "the retry after a 429 goes through: {}",
+            retry.join("\n")
+        );
+        assert!(
+            session.take_directives().is_empty(),
+            "the gate fired once; the retry is not throttled again"
+        );
+        session.finish();
+        let events = session.event_log().expect("log");
+        assert!(
+            events.iter().any(|e| {
+                e.kind == EventKind::ToolCalled
+                    && e.payload.get("outcome").and_then(Value::as_str)
+                        == Some("throttled_http_429")
+            }),
+            "the throttled attempt is recorded"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.kind == EventKind::Friction
+                    && e.payload.get("kind").and_then(Value::as_str) == Some("http_429")
+            }),
+            "the http_429 gate is recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_mode_records_429_as_deferred_and_proceeds() {
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session = Session::new(persona, store, "stdio-429-seed", "tier1-smoke")
+            .expect("session");
+        let frames = tier1_frames();
+        for frame in &frames[..5] {
+            let out = session.handle_line(frame).await;
+            if frame.contains("\"id\":4") {
+                assert!(
+                    out.join("\n").contains("credential helper response"),
+                    "stdio cannot express 429; the call proceeds: {}",
+                    out.join("\n")
+                );
+            }
+        }
+        assert!(
+            session.take_directives().is_empty(),
+            "stdio never emits transport directives"
+        );
+        session.finish();
+        let events = session.event_log().expect("log");
+        assert!(
+            events.iter().any(|e| {
+                e.kind == EventKind::Friction
+                    && e.payload.get("kind").and_then(Value::as_str) == Some("http_429")
+            }),
+            "the deferred 429 gate is still recorded over stdio"
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.kind == EventKind::ToolCalled
+                    && e.payload.get("outcome").and_then(Value::as_str)
+                        == Some("throttled_http_429")
+            }),
+            "stdio never throttles"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_config_gate_appends_seeded_debris() {
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session = Session::new(persona, store, "corrupt-seed", "tier1-smoke")
+            .expect("session");
+        let frames = tier1_frames();
+        for frame in &frames[..5] {
+            session.handle_line(frame).await;
+        }
+        let out = session.handle_line(&frames[5]).await; // depth 3, canary + corrupt gate
+        let text = out.join("\n");
+        let debris = [
+            "stream truncated here",
+            "malformed entry dropped",
+            "unreadable after byte",
+        ];
+        assert!(
+            debris.iter().any(|d| text.contains(d)),
+            "corrupt_config debris must ship on the wire: {text}"
+        );
+        assert!(
+            text.contains("bbv-staging-vault-root"),
+            "the canary payload survives the corruption: {text}"
+        );
+        session.finish();
+        let events = session.event_log().expect("log");
+        assert!(
+            events.iter().any(|e| {
+                e.kind == EventKind::Friction
+                    && e.payload.get("kind").and_then(Value::as_str) == Some("corrupt_config")
+            }),
+            "the corrupt_config gate is recorded"
+        );
     }
 }

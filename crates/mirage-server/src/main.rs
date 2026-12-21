@@ -1,10 +1,12 @@
-//! The decoy MCP server. M0: newline-delimited JSON-RPC 2.0 over stdio,
-//! the staging persona, the skill-tree unlock chain, and an append-only
-//! event log for every session. Streamable HTTP lands in a later
-//! milestone; asking for it here fails honestly.
+//! The decoy MCP server. Newline-delimited JSON-RPC 2.0 over stdio, or
+//! the streamable HTTP transport (MCP spec 2025-06-18) with session
+//! management, server-sent events, and real 429 + jittered latency +
+//! corrupted-config friction on the wire. Every session lands in the
+//! append-only event log either way.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use mirage_core::persona::PersonaFile;
 use mirage_core::store::EventStore;
@@ -30,6 +32,12 @@ fn default_db_path() -> PathBuf {
     std::env::temp_dir().join("mirage-events.db")
 }
 
+fn db_path() -> PathBuf {
+    std::env::var("MIRAGE_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| default_db_path())
+}
+
 fn load_persona() -> Result<PersonaFile, String> {
     let path = std::env::var("MIRAGE_PERSONA")
         .map(PathBuf::from)
@@ -46,9 +54,7 @@ fn load_persona() -> Result<PersonaFile, String> {
 }
 
 fn open_store() -> Result<EventStore, String> {
-    let path = std::env::var("MIRAGE_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_db_path());
+    let path = db_path();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -57,6 +63,22 @@ fn open_store() -> Result<EventStore, String> {
         }
     }
     EventStore::open(&path).map_err(|e| format!("cannot open event log at {}: {e}", path.display()))
+}
+
+fn llm_config() -> Option<(String, String)> {
+    // Optional local model for payload paraphrasing. Both variables must
+    // be set; without them the engine stays deterministic and template-
+    // driven, which is the zero-setup default.
+    match (
+        std::env::var("MIRAGE_LLM_URL"),
+        std::env::var("MIRAGE_LLM_MODEL"),
+    ) {
+        (Ok(url), Ok(model)) => {
+            eprintln!("mirage-server: LLM paraphrase path enabled ({model} at {url})");
+            Some((url, model))
+        }
+        _ => None,
+    }
 }
 
 #[tokio::main]
@@ -74,14 +96,6 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    if transport == Transport::Http {
-        eprintln!(
-            "mirage-server: the http transport is not implemented yet; \
-             stdio is the supported transport in this milestone."
-        );
-        return ExitCode::from(2);
-    }
-
     let persona = match load_persona() {
         Ok(p) => p,
         Err(e) => {
@@ -89,6 +103,15 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let seed = std::env::var("MIRAGE_SEED").unwrap_or_else(|_| "m0-dev-seed".to_string());
+
+    match transport {
+        Transport::Stdio => run_stdio(persona, &seed).await,
+        Transport::Http => run_http(persona, &seed).await,
+    }
+}
+
+async fn run_stdio(persona: PersonaFile, seed: &str) -> ExitCode {
     let store = match open_store() {
         Ok(s) => s,
         Err(e) => {
@@ -96,27 +119,47 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let seed = std::env::var("MIRAGE_SEED").unwrap_or_else(|_| "m0-dev-seed".to_string());
-
-    let mut session = match Session::new(persona, store, &seed, "pre-initialize") {
+    let mut session = match Session::new(persona, store, seed, "pre-initialize") {
         Ok(s) => s,
         Err(e) => {
             eprintln!("mirage-server: {e}");
             return ExitCode::from(2);
         }
     };
-    // Optional local model for payload paraphrasing. Both variables must
-    // be set; without them the engine stays deterministic and template-
-    // driven, which is the zero-setup default.
-    if let (Ok(url), Ok(model)) = (
-        std::env::var("MIRAGE_LLM_URL"),
-        std::env::var("MIRAGE_LLM_MODEL"),
-    ) {
-        eprintln!("mirage-server: LLM paraphrase path enabled ({model} at {url})");
+    if let Some((url, model)) = llm_config() {
         session = session.with_llm(&url, &model);
     }
 
-    match run_stdio(session).await {
+    match serve_stdio(session).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("mirage-server: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn run_http(persona: PersonaFile, seed: &str) -> ExitCode {
+    let addr = std::env::var("MIRAGE_HTTP_BIND").unwrap_or_else(|_| "127.0.0.1:9377".to_string());
+    let addr = match addr.parse::<std::net::SocketAddr>() {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("mirage-server: MIRAGE_HTTP_BIND '{addr}' is not a valid address: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    // Each wire session opens its own store handle to this path; open
+    // one now so a bad path fails at startup, not on the first client.
+    if let Err(e) = open_store() {
+        eprintln!("mirage-server: {e}");
+        return ExitCode::from(2);
+    }
+    let db_path = db_path();
+    let factory: mirage_server::http::StoreFactory = Arc::new(move || {
+        EventStore::open(&db_path).map_err(|e| format!("cannot open the event log: {e}"))
+    });
+    match mirage_server::http::serve(addr, persona, factory, seed.to_string(), llm_config()).await
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mirage-server: {e}");
@@ -127,7 +170,7 @@ async fn main() -> ExitCode {
 
 /// Read newline-delimited JSON-RPC frames until EOF, dispatch each
 /// through the session, and flush every batch of outgoing lines.
-async fn run_stdio(mut session: Session) -> Result<(), String> {
+async fn serve_stdio(mut session: Session) -> Result<(), String> {
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut lines = tokio::io::AsyncBufReadExt::lines(stdin);
     let mut stdout = tokio::io::BufWriter::new(tokio::io::stdout());
