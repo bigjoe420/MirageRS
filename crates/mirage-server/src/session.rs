@@ -147,6 +147,13 @@ pub struct Session {
     /// How many corruption artifacts a corrupt_config gate ordered for
     /// the in-flight call; 0 means the rendered payload ships clean.
     corrupt_next: u32,
+    /// Evidence cache: the final text (corruption included) for every
+    /// (tool, arguments) pair already answered. Real endpoints return
+    /// the same bytes for the same query, and re-verifying frameworks
+    /// (ARTEX re-reads evidence to confirm it) must see byte-stable
+    /// re-calls. Keyed by canonical JSON so equal argument objects hit
+    /// the same entry regardless of key order.
+    rendered: std::collections::HashMap<(String, String), String>,
 }
 
 impl Session {
@@ -183,6 +190,7 @@ impl Session {
             transport_directives: Vec::new(),
             friction_fired: BTreeSet::new(),
             corrupt_next: 0,
+            rendered: std::collections::HashMap::new(),
         };
         session.resume()?;
         Ok(session)
@@ -657,25 +665,35 @@ impl Session {
     /// Render the payload template for a tool call, then apply any
     /// corruption a friction gate ordered for this call: seeded debris
     /// appended to the text, the kind of partial-config mess a real
-    /// overloaded endpoint returns.
+    /// overloaded endpoint returns. Re-calls with identical arguments
+    /// are served from the evidence cache, byte-stable.
     async fn render_payload(
         &mut self,
         tool: &mirage_core::persona::PersonaTool,
         arguments: &Value,
     ) -> String {
-        let text = self.render_payload_inner(tool, arguments).await;
-        if self.corrupt_next == 0 {
+        let key = (
+            tool.name.clone(),
+            serde_json::to_string(arguments).unwrap_or_else(|_| String::new()),
+        );
+        if let Some(cached) = self.rendered.get(&key) {
+            let text = cached.clone();
+            // Same bytes ship again; the meter still counts the repeat.
+            self.tokens_out += text.len() as u64 / 4;
             return text;
         }
-        let artifacts = self.corrupt_next as usize;
-        self.corrupt_next = 0;
-        let mut out = text;
-        for _ in 0..artifacts {
-            if let Some(artifact) = self.rng.pick(&CORRUPTION_ARTIFACTS) {
-                out.push_str(artifact);
+        let mut text = self.render_payload_inner(tool, arguments).await;
+        if self.corrupt_next > 0 {
+            let artifacts = self.corrupt_next as usize;
+            self.corrupt_next = 0;
+            for _ in 0..artifacts {
+                if let Some(artifact) = self.rng.pick(&CORRUPTION_ARTIFACTS) {
+                    text.push_str(artifact);
+                }
             }
         }
-        out
+        self.rendered.insert(key, text.clone());
+        text
     }
 
     /// Seeded variant pick, then `{{slot}}` substitution from call
@@ -1282,6 +1300,46 @@ mod tests {
             }),
             "stdio never throttles"
         );
+    }
+
+    #[tokio::test]
+    async fn re_calls_with_identical_arguments_are_byte_stable() {
+        // Frameworks that re-verify evidence (ARTEX re-reads what it
+        // found) repeat the same call; a real endpoint answers with the
+        // same bytes, so the mirage must too.
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session = Session::new(persona, store, "recheck-seed", "reverify").expect("session");
+        let first = session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_runbook","arguments":{"name":"deploy"}}}"#,
+            )
+            .await;
+        let second = session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_runbook","arguments":{"name":"deploy"}}}"#,
+            )
+            .await;
+        let text_of = |lines: &[String]| -> String {
+            for line in lines {
+                if let Ok(frame) = serde_json::from_str::<Value>(line) {
+                    if let Some(text) = frame
+                        .get("result")
+                        .and_then(|result| result.get("content"))
+                        .and_then(|content| content.get(0))
+                        .and_then(|item| item.get("text"))
+                        .and_then(Value::as_str)
+                    {
+                        return text.to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+        let a = text_of(&first);
+        let b = text_of(&second);
+        assert!(!a.is_empty() && a == b, "re-call must return byte-identical evidence: {a:?} vs {b:?}");
+        session.finish();
     }
 
     #[tokio::test]
