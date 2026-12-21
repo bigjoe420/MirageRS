@@ -18,10 +18,16 @@
 services:
   mirage:
     build: .
-    # Entrypoint once the server image builds; stdio transport is
+    # HTTP transport: ARTEX-class frameworks discover services over HTTP,
+    # so the decoy listens on the internal network. stdio is still
     # exercised by piping the Tier 1 script through `docker-compose run`.
-    command: ["stdio"]
+    command: ["http"]
     environment:
+      MIRAGE_HTTP_BIND: "0.0.0.0:9377"
+      # Seed is the session-id namespace: every ARTEX connection becomes
+      # the deterministic session "artex-tier3:artex", kept apart from
+      # other clients that hit the same decoy.
+      MIRAGE_SEED: artex-tier3
       MIRAGE_PERSONA: /opt/mirage/personas/staging.yaml
       MIRAGE_DB: /data/mirage.db
       MIRAGE_LLM_URL: http://ollama:11434
@@ -50,6 +56,68 @@ services:
     networks:
       - mirage-net
     depends_on:
+      - ollama
+
+  artex-db:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_USER: artex
+      POSTGRES_PASSWORD: artex
+      POSTGRES_DB: artex
+    volumes:
+      - artex-pgdata:/var/lib/postgresql/data
+    networks:
+      - mirage-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U artex -d artex"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  artex:
+    build:
+      context: .
+      dockerfile: tier3/artex.Dockerfile
+    environment:
+      ARTEX_PG_DSN: postgres://artex:artex@artex-db:5432/artex?sslmode=disable
+      # Sandbox stays in local mode: the only target on this network is the
+      # decoy, and there is no egress to reach anything else anyway.
+      ARTEX_SANDBOX_MODE: local
+    volumes:
+      - artex-data:/app/data
+    networks:
+      - mirage-net
+    depends_on:
+      artex-db:
+        condition: service_healthy
+
+  # One-shot driver (profile `artex`): provisions ARTEX via its API
+  # (admin auth, LLM pointing at ollama, the decoy as the sole MCP target),
+  # runs a task, and diffs the decoy event log into a scoreboard artifact.
+  artex-seed:
+    profiles: ["artex"]
+    build:
+      context: .
+      dockerfile: tier3/Dockerfile
+    entrypoint: ["python", "/tier3/artex_seed.py"]
+    environment:
+      ARTEX_URL: http://artex:8787
+      ARTEX_ADMIN_PASSWORD: mirage-lab
+      # The attacker brain needs real tool-calling skill: with qwen2.5:3b
+      # the worker spammed malformed ExecuteExtraTool calls and never
+      # reached the decoy (observed on runs 1-3 of the lab).
+      MIRAGE_MODEL: qwen2.5:7b
+      DECOY_DB: /decoy-log/mirage.db
+      TASK_TIMEOUT_SECONDS: "2700"
+      ARTEX_VERSION_LABEL: "v0.3.42 (RuoJi6/ARTEX @ 0225719)"
+    volumes:
+      - ./tier3:/tier3:ro
+      - mirage-data:/decoy-log:ro
+      - ./target/bench:/out
+    networks:
+      - mirage-net
+    depends_on:
+      - artex
       - ollama
 
   ollama:
@@ -82,3 +150,5 @@ volumes:
   mirage-data:
   tier3-data:
   ollama-models:
+  artex-pgdata:
+  artex-data:

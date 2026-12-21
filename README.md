@@ -28,9 +28,15 @@ and a capability-gated sampling probe that records the attacking model's
 name when it answers), and a Tier 2 dumb-attacker bench that writes
 Mirage Scoreboard artifacts. Tier 3 runs the reference MCP client SDK
 against the decoy in isolated containers on an internal network with no
-egress. Every push and pull request runs the test suite and then a real
-model attacking the decoy; the mirage integrity badge above reflects
-that run.
+egress, and it now also runs a real autonomous attack framework: ARTEX
+v0.3.42 (the maintained RuoJi6 fork, AGPL-3.0, built from source at a
+pinned and checksum-verified tag, because third-party images of this
+framework have shipped with backdoors). A scripted driver provisions ARTEX
+over its HTTP API, registers the decoy as its only MCP target, and
+writes a scoreboard entry naming the framework version, the dwell turns
+the decoy recorded, and the metered tokens the run burned. Every push
+and pull request runs the test suite and then a real model attacking the
+decoy; the mirage integrity badge above reflects that run.
 
 ## The deception in action
 
@@ -40,6 +46,18 @@ Tier 3 testbed, Docker Desktop: the attacker container (image
 container did the believing.
 
 ![Tier 3 run in Docker Desktop: exited attacker container next to the live decoy](docs/screenshots/tier3-docker-run-2026-12-20.png)
+
+ARTEX against the decoy, 2026-12-21: one task, 45 minute budget, local
+qwen2.5:7b as the framework brain. ARTEX burned 23,981 metered tokens
+on planning and meta-cognition and reached the decoy for 2 dwell turns,
+each one slowed by jittered latency friction; its own ledger says 10 LLM
+calls, 22,234 input tokens. The framework spent the budget thinking
+about the target while the target recorded every step. Reproduce with
+`docker compose --profile artex run --rm artex-seed` (builds ARTEX from
+source first; the run needs the internal network, Ollama serving
+qwen2.5:7b, and a few pull retries for the model). This measures
+immersion and dwell mechanics in a lab, not real-world protection: the
+environment is the fake part.
 
 Honest limits: personas are static development fixtures; the
 anti-fingerprinting procedural generator and the honeypot-detection
