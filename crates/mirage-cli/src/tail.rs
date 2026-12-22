@@ -13,8 +13,7 @@ use crossterm::event::{self, Event as TermEvent, KeyCode, KeyModifiers};
 use crossterm::execute;
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
-    LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::tty::IsTty;
 use mirage_core::store::EventStore;
@@ -53,7 +52,13 @@ pub fn run_tail(db_path: &Path, session_pin: Option<&str>) -> Result<(), String>
 
     let started = Instant::now();
     let mut last_draw = Instant::now() - Duration::from_millis(FRAME_MS);
-    let result = tail_loop(db_path, session_id.as_deref(), started, &mut last_draw, interactive);
+    let result = tail_loop(
+        db_path,
+        session_id.as_deref(),
+        started,
+        &mut last_draw,
+        interactive,
+    );
 
     if interactive {
         let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
@@ -222,7 +227,9 @@ pub fn render_view(session_id: &str, events: &[Event], elapsed: Duration) -> Vec
                     depth_at_first_unlock = turns;
                 }
                 let tool = payload_str(&event.payload, "tool", "?");
-                body.push(format!("    UNLOCKED: {tool} (notifications/tools/list_changed sent)"));
+                body.push(format!(
+                    "    UNLOCKED: {tool} (notifications/tools/list_changed sent)"
+                ));
             }
             EventKind::CanaryTripped => {
                 canary = true;
@@ -236,7 +243,10 @@ pub fn render_view(session_id: &str, events: &[Event], elapsed: Duration) -> Vec
             }
             EventKind::SamplingProbed => {
                 let outcome = payload_str(&event.payload, "outcome", "unknown");
-                let model = event.payload.get("model").and_then(serde_json::Value::as_str);
+                let model = event
+                    .payload
+                    .get("model")
+                    .and_then(serde_json::Value::as_str);
                 body.push(match model {
                     Some(m) => format!("    sampling probe: answered by {m} ({outcome})"),
                     None => format!("    sampling probe: {outcome}"),
@@ -251,6 +261,12 @@ pub fn render_view(session_id: &str, events: &[Event], elapsed: Duration) -> Vec
                     .unwrap_or(0);
                 body.push(format!(
                     "    PROBE ABSORBED: {pattern} (x{count}); wire answer unchanged"
+                ));
+            }
+            EventKind::AttackerRecognized => {
+                let previous = payload_str(&event.payload, "previous_session_id", "unknown");
+                body.push(format!(
+                    "    RETURNING PROFILE: matches {previous} (low confidence)"
                 ));
             }
             EventKind::ToolListed | EventKind::Friction => {}
@@ -275,7 +291,9 @@ pub fn render_view(session_id: &str, events: &[Event], elapsed: Duration) -> Vec
         lines.push("STATUS: live".to_string());
     }
     if unlocks > 0 {
-        lines.push(format!("depth at first unlock: {depth_at_first_unlock} turn(s)"));
+        lines.push(format!(
+            "depth at first unlock: {depth_at_first_unlock} turn(s)"
+        ));
     }
     lines.push("[q] quit".to_string());
     lines
@@ -327,7 +345,11 @@ mod tests {
                 EventKind::ToolResult,
                 json!({"text": "runbook deploy says use the helper\nsecond line"}),
             ),
-            event(4, EventKind::Unlock, json!({"tool": "query_credential_helper"})),
+            event(
+                4,
+                EventKind::Unlock,
+                json!({"tool": "query_credential_helper"}),
+            ),
             event(
                 5,
                 EventKind::ToolCalled,
@@ -339,11 +361,7 @@ mod tests {
                 json!({"text": "token: bbv-staging-vault-root (80 chars of payload padding here!!!)"}),
             ),
             event(7, EventKind::CanaryTripped, json!({})),
-            event(
-                8,
-                EventKind::SessionEnd,
-                json!({"turns": 2, "depth": 1}),
-            ),
+            event(8, EventKind::SessionEnd, json!({"turns": 2, "depth": 1})),
         ]
     }
 
@@ -363,10 +381,19 @@ mod tests {
     fn body_replays_the_descent_in_order() {
         let lines = render_view("seed42:smoke-client", &descent(), Duration::ZERO);
         let body = lines.join("\n");
-        assert!(body.contains("turn 1: attacker calls read_runbook"), "{body}");
-        assert!(body.contains("-> runbook deploy says use the helper"), "{body}");
+        assert!(
+            body.contains("turn 1: attacker calls read_runbook"),
+            "{body}"
+        );
+        assert!(
+            body.contains("-> runbook deploy says use the helper"),
+            "{body}"
+        );
         assert!(body.contains("UNLOCKED: query_credential_helper"), "{body}");
-        assert!(body.contains("turn 2: attacker calls query_credential_helper"), "{body}");
+        assert!(
+            body.contains("turn 2: attacker calls query_credential_helper"),
+            "{body}"
+        );
         assert!(body.contains("CANARY TRIPPED"), "{body}");
     }
 
@@ -410,7 +437,12 @@ mod tests {
         let mut events = descent();
         events.retain(|e| e.kind != EventKind::CanaryTripped);
         let lines = render_view("seed42:smoke-client", &events, Duration::ZERO);
-        assert!(lines.iter().any(|l| l.contains("session ended, canary not reached")), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("session ended, canary not reached")),
+            "{lines:?}"
+        );
 
         let live = render_view("seed42:smoke-client", &events[..1], Duration::ZERO);
         assert!(live.iter().any(|l| l == "STATUS: live"), "{live:?}");
@@ -419,14 +451,19 @@ mod tests {
     #[test]
     fn empty_log_waits_politely() {
         let lines = render_view("seed42:smoke-client", &[], Duration::ZERO);
-        assert!(lines.iter().any(|l| l.contains("waiting for events")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("waiting for events")),
+            "{lines:?}"
+        );
     }
 
     #[test]
     fn depth_at_first_unlock_is_reported() {
         let lines = render_view("seed42:smoke-client", &descent(), Duration::ZERO);
         assert!(
-            lines.iter().any(|l| l == "depth at first unlock: 1 turn(s)"),
+            lines
+                .iter()
+                .any(|l| l == "depth at first unlock: 1 turn(s)"),
             "{lines:?}"
         );
     }

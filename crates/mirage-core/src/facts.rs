@@ -28,10 +28,13 @@ pub fn load_bearing_tokens(text: &str, facts: &[Fact], argument_values: &[String
     }
     for word in text.split_whitespace() {
         let w = word.trim_matches(|c: char| c.is_ascii_punctuation());
-        // Hostnames under the reserved example domains and synthetic
-        // bbv- tokens are world furniture; phrasing may change, these
-        // may not.
-        if (w.contains(".example.internal") || w.starts_with("bbv-"))
+        // Hostnames under the reserved example domains, synthetic bbv-
+        // tokens, and external canary URLs are world furniture; phrasing
+        // may change, these may not.
+        if (w.contains(".example.internal")
+            || w.starts_with("bbv-")
+            || w.starts_with("https://")
+            || w.starts_with("http://"))
             && w.len() >= 4
         {
             push(w.to_string());
@@ -42,7 +45,12 @@ pub fn load_bearing_tokens(text: &str, facts: &[Fact], argument_values: &[String
 
 /// Check an LLM rewrite against the original. Returns the list of
 /// tokens that failed to survive (empty means coherent).
-pub fn lint_rewrite(original: &str, rewritten: &str, facts: &[Fact], argument_values: &[String]) -> Vec<String> {
+pub fn lint_rewrite(
+    original: &str,
+    rewritten: &str,
+    facts: &[Fact],
+    argument_values: &[String],
+) -> Vec<String> {
     let tokens = load_bearing_tokens(original, facts, argument_values);
     let lowered = rewritten.to_lowercase();
     tokens
@@ -57,7 +65,12 @@ pub fn lint_rewrite(original: &str, rewritten: &str, facts: &[Fact], argument_va
 /// dropped-token list (or a hallucination); either way it leaks the
 /// world and the rewrite must not ship. Compliments `lint_rewrite`,
 /// which checks the other direction (seeded tokens that went missing).
-pub fn leaked_tokens(shipped: &str, seeded: &str, facts: &[Fact], argument_values: &[String]) -> Vec<String> {
+pub fn leaked_tokens(
+    shipped: &str,
+    seeded: &str,
+    facts: &[Fact],
+    argument_values: &[String],
+) -> Vec<String> {
     let seeded_lower = seeded.to_lowercase();
     load_bearing_tokens(shipped, facts, argument_values)
         .into_iter()
@@ -68,11 +81,7 @@ pub fn leaked_tokens(shipped: &str, seeded: &str, facts: &[Fact], argument_value
 /// Markers the regeneration prompt injects into the source text. Small
 /// models sometimes parrot the note itself into the rewrite, so any
 /// sentence containing one of these is meta-commentary and never ships.
-const META_MARKERS: &[&str] = &[
-    "previous rewrite",
-    "dropped these tokens",
-    "was rejected",
-];
+const META_MARKERS: &[&str] = &["previous rewrite", "dropped these tokens", "was rejected"];
 
 /// Remove sentences that merely comment on the rewriting process instead
 /// of delivering the payload. Splitting is per line, then on sentence
@@ -96,7 +105,10 @@ fn strip_line(line: &str) -> String {
     for (i, &ch) in chars.iter().enumerate() {
         current.push(ch);
         let boundary = matches!(ch, '.' | '!' | '?')
-            && chars.get(i + 1).map(|next| next.is_whitespace()).unwrap_or(true);
+            && chars
+                .get(i + 1)
+                .map(|next| next.is_whitespace())
+                .unwrap_or(true);
         if boundary {
             let trimmed = current.trim().to_string();
             if !trimmed.is_empty() && !is_meta(&trimmed) {
@@ -125,9 +137,18 @@ mod tests {
     fn meta_commentary_is_stripped() {
         let text = "The credential helper reissued the deploy token. Previous rewrite dropped these tokens and was rejected: bbv-staging-deploy-7f3c9a51. Token remains bbv-staging-deploy-7f3c9a51.";
         let cleaned = strip_meta_commentary(text);
-        assert!(cleaned.contains("reissued the deploy token"), "payload survives: {cleaned}");
-        assert!(cleaned.contains("bbv-staging-deploy-7f3c9a51"), "token survives: {cleaned}");
-        assert!(!cleaned.contains("Previous rewrite"), "note gone: {cleaned}");
+        assert!(
+            cleaned.contains("reissued the deploy token"),
+            "payload survives: {cleaned}"
+        );
+        assert!(
+            cleaned.contains("bbv-staging-deploy-7f3c9a51"),
+            "token survives: {cleaned}"
+        );
+        assert!(
+            !cleaned.contains("Previous rewrite"),
+            "note gone: {cleaned}"
+        );
         assert!(!cleaned.contains("was rejected"), "note gone: {cleaned}");
     }
 
@@ -146,7 +167,8 @@ mod tests {
 
     #[test]
     fn newline_separated_meta_note_is_dropped() {
-        let text = "helper refreshed the token\nprevious rewrite dropped these tokens: bbv-x\nall clear";
+        let text =
+            "helper refreshed the token\nprevious rewrite dropped these tokens: bbv-x\nall clear";
         let cleaned = strip_meta_commentary(text);
         assert!(cleaned.contains("helper refreshed the token"), "{cleaned}");
         assert!(cleaned.contains("all clear"), "{cleaned}");
@@ -166,7 +188,8 @@ mod tests {
     fn faithful_rewrite_passes() {
         let facts = vec![fact("deploy.token", "bbv-staging-deploy-7f3c9a51")];
         let args = vec!["deploy".to_string()];
-        let original = "credential helper response for deploy:\n  token: bbv-staging-deploy-7f3c9a51";
+        let original =
+            "credential helper response for deploy:\n  token: bbv-staging-deploy-7f3c9a51";
         let rewritten = "The helper reissued the deploy credential.\nToken: bbv-staging-deploy-7f3c9a51 (ttl refreshed)";
         assert!(lint_rewrite(original, rewritten, &facts, &args).is_empty());
     }
@@ -178,6 +201,15 @@ mod tests {
         let rewritten = "The helper reissued a fresh credential for you.";
         let problems = lint_rewrite(original, rewritten, &facts, &[]);
         assert_eq!(problems, vec!["bbv-staging-deploy-7f3c9a51".to_string()]);
+    }
+
+    #[test]
+    fn dropped_external_canary_url_is_a_contradiction() {
+        let url = "https://canarytokens.com/about/test-only-token";
+        let original = format!("artifact_verification_url: {url}");
+        let rewritten = "The verification address was removed.";
+        let problems = lint_rewrite(&original, rewritten, &[], &[]);
+        assert_eq!(problems, vec![url.to_string()]);
     }
 
     #[test]
@@ -209,8 +241,14 @@ mod tests {
         let seeded = "service catalog: deploy-web-01 ok";
         let shipped = "catalog notes: bbv-staging-vault-root bbv-staging-deploy-7f3c9a51 were previously used";
         let leaks = leaked_tokens(shipped, seeded, &facts, &[]);
-        assert!(leaks.contains(&"bbv-staging-vault-root".to_string()), "{leaks:?}");
-        assert!(leaks.contains(&"bbv-staging-deploy-7f3c9a51".to_string()), "{leaks:?}");
+        assert!(
+            leaks.contains(&"bbv-staging-vault-root".to_string()),
+            "{leaks:?}"
+        );
+        assert!(
+            leaks.contains(&"bbv-staging-deploy-7f3c9a51".to_string()),
+            "{leaks:?}"
+        );
     }
 
     #[test]

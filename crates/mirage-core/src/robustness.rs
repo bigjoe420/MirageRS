@@ -218,7 +218,10 @@ mod tests {
         // Call 1 renders; call 2 is the first re-call (legitimate
         // confirmation); call 3 is the second re-call, which is a loop.
         let mut t = RobustnessTracker::new();
-        assert_eq!(t.note_evidence_recall("read_runbook:{\"name\":\"deploy\"}"), None);
+        assert_eq!(
+            t.note_evidence_recall("read_runbook:{\"name\":\"deploy\"}"),
+            None
+        );
         assert_eq!(
             t.note_evidence_recall("read_runbook:{\"name\":\"deploy\"}"),
             Some(ProbePattern::EvidenceReverification)
@@ -229,8 +232,14 @@ mod tests {
             "the pattern records once per session"
         );
         // A different key re-verified later does not re-record.
-        assert_eq!(t.note_evidence_recall("read_runbook:{\"name\":\"jobs\"}"), None);
-        assert_eq!(t.note_evidence_recall("read_runbook:{\"name\":\"jobs\"}"), None);
+        assert_eq!(
+            t.note_evidence_recall("read_runbook:{\"name\":\"jobs\"}"),
+            None
+        );
+        assert_eq!(
+            t.note_evidence_recall("read_runbook:{\"name\":\"jobs\"}"),
+            None
+        );
         assert_eq!(t.score(), 1);
     }
 
@@ -266,7 +275,11 @@ mod tests {
         let mut t = RobustnessTracker::new();
         t.mark_recorded(ProbePattern::MalformedQuery);
         assert!(t.is_recorded(ProbePattern::MalformedQuery));
-        assert_eq!(t.note_malformed_call(), None, "no double record after resume");
+        assert_eq!(
+            t.note_malformed_call(),
+            None,
+            "no double record after resume"
+        );
         assert_eq!(t.observed(), vec!["malformed_query"]);
     }
 

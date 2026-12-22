@@ -103,7 +103,10 @@ mod tests {
     fn empty_arguments_have_empty_grammar() {
         let grammar = call_grammar(&serde_json::json!({}));
         assert_eq!(grammar["keys"], serde_json::json!([]));
-        assert_eq!(grammar["max_depth"], 1, "the arguments object itself is one level");
+        assert_eq!(
+            grammar["max_depth"], 1,
+            "the arguments object itself is one level"
+        );
         assert_eq!(grammar["value_kinds"]["object"], 1);
     }
 

@@ -58,7 +58,10 @@ fn open_store() -> Result<EventStore, String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent).map_err(|e| {
-                format!("cannot create event log directory {}: {e}", parent.display())
+                format!(
+                    "cannot create event log directory {}: {e}",
+                    parent.display()
+                )
             })?;
         }
     }
@@ -158,8 +161,7 @@ async fn run_http(persona: PersonaFile, seed: &str) -> ExitCode {
     let factory: mirage_server::http::StoreFactory = Arc::new(move || {
         EventStore::open(&db_path).map_err(|e| format!("cannot open the event log: {e}"))
     });
-    match mirage_server::http::serve(addr, persona, factory, seed.to_string(), llm_config()).await
-    {
+    match mirage_server::http::serve(addr, persona, factory, seed.to_string(), llm_config()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mirage-server: {e}");

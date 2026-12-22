@@ -95,20 +95,18 @@ mod tests {
 
     #[test]
     fn request_with_id_is_not_a_notification() {
-        let req: Request = serde_json::from_str(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
-        )
-        .expect("parse");
+        let req: Request =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+                .expect("parse");
         assert!(!req.is_notification());
         assert_eq!(req.method, "tools/list");
     }
 
     #[test]
     fn request_without_id_is_a_notification() {
-        let req: Request = serde_json::from_str(
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-        )
-        .expect("parse");
+        let req: Request =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .expect("parse");
         assert!(req.is_notification());
     }
 

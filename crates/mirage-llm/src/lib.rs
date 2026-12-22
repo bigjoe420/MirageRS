@@ -94,7 +94,10 @@ impl OllamaClient {
     /// Ask the model to fill the requested slots as JSON (Ollama
     /// `format: "json"` constrains output). Returns `LlmError` on any
     /// failure; never panics, never invents slots.
-    pub async fn fill_slots(&self, request: &GenerationRequest) -> Result<GenerationResult, LlmError> {
+    pub async fn fill_slots(
+        &self,
+        request: &GenerationRequest,
+    ) -> Result<GenerationResult, LlmError> {
         let prompt = build_prompt(request);
         let filled = self.generate_json_object(&prompt, &request.slots).await?;
         Ok(GenerationResult { filled })

@@ -20,6 +20,7 @@ pub mod persona;
 pub mod rng;
 pub mod robustness;
 pub mod store;
+pub mod strategy;
 
 /// Bumped on any breaking change to the event schema. Old records must
 /// keep parsing: additive changes only, with serde defaults.
@@ -71,6 +72,9 @@ pub enum EventKind {
     /// absorbed in-world; payload carries the pattern name, its count,
     /// and the absorption. Wire bytes never change shape (rule 9).
     ProbeObserved,
+    /// A low-confidence returning profile matched an earlier session by
+    /// client name and first successful tool-call grammar.
+    AttackerRecognized,
     /// Session closed; payload carries the dwell summary.
     SessionEnd,
 }
@@ -150,7 +154,10 @@ mod tests {
         assert_eq!(from_old.schema_version, SCHEMA_VERSION);
         let old_bytes = canonical_bytes(&from_old);
         let new_bytes = canonical_bytes(&sample_event());
-        assert_eq!(old_bytes, new_bytes, "canonical encoding must be byte-stable");
+        assert_eq!(
+            old_bytes, new_bytes,
+            "canonical encoding must be byte-stable"
+        );
     }
 
     #[test]

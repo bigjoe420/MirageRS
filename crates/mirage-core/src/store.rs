@@ -193,7 +193,11 @@ impl EventStore {
             .map_err(sqlite_err)?;
         let rows = stmt
             .query_map(params![session_id], |row| {
-                Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?, row.get::<_, String>(2)?))
+                Ok((
+                    row.get::<_, i64>(0)? as u64,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })
             .map_err(sqlite_err)?;
 
@@ -209,13 +213,12 @@ impl EventStore {
                     computed,
                 });
             }
-            let event: Event = serde_json::from_slice(&canonical).map_err(|e| {
-                StoreError::Decode {
+            let event: Event =
+                serde_json::from_slice(&canonical).map_err(|e| StoreError::Decode {
                     session_id: session_id.to_string(),
                     seq,
                     reason: e.to_string(),
-                }
-            })?;
+                })?;
             events.push(event);
         }
         Ok(events)
@@ -235,6 +238,24 @@ impl EventStore {
             .optional()
             .map_err(sqlite_err)?;
         Ok(row)
+    }
+
+    /// Every recorded session id in stable lexical order. Multi-session
+    /// attribution reads these histories through the same checksum checks
+    /// as the operator tools; no separate identity store is needed.
+    pub fn session_ids(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT session_id FROM events ORDER BY session_id ASC")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.map_err(sqlite_err)?);
+        }
+        Ok(ids)
     }
 
     /// Seed or replace a world fact for a persona. Facts are the single
@@ -300,13 +321,25 @@ mod tests {
     fn append_and_read_back_round_trip() {
         let mut store = EventStore::open_in_memory().expect("open");
         store
-            .append("s1", EventKind::SessionStart, serde_json::json!({"seed": "x"}))
+            .append(
+                "s1",
+                EventKind::SessionStart,
+                serde_json::json!({"seed": "x"}),
+            )
             .expect("append");
         store
-            .append("s1", EventKind::ToolCalled, serde_json::json!({"tool": "read_runbook"}))
+            .append(
+                "s1",
+                EventKind::ToolCalled,
+                serde_json::json!({"tool": "read_runbook"}),
+            )
             .expect("append");
         store
-            .append("s2", EventKind::SessionStart, serde_json::json!({"seed": "y"}))
+            .append(
+                "s2",
+                EventKind::SessionStart,
+                serde_json::json!({"seed": "y"}),
+            )
             .expect("append");
 
         let s1 = store.session_events("s1").expect("read s1");
@@ -321,6 +354,7 @@ mod tests {
         let s2 = store.session_events("s2").expect("read s2");
         assert_eq!(s2.len(), 1);
         assert_eq!(s2[0].seq, 1, "sequences are per-session, not global");
+        assert_eq!(store.session_ids().expect("session ids"), vec!["s1", "s2"]);
     }
 
     #[test]

@@ -12,14 +12,16 @@ use mirage_core::store::EventStore;
 use mirage_core::EventKind;
 use mirage_server::session::Session;
 
+mod detection;
 mod tail;
 
 const USAGE: &str = "mirage-cli: MirageRS operator console
 
 USAGE:
-    mirage-cli --simulate            Replay a canned attacker descent (no Ollama, no Docker, no keys)
-    mirage-cli --tail [--session ID] Live view of a session in the shared event log (MIRAGE_DB)
-    mirage-cli --help                Show this text
+    mirage-cli --simulate                          Replay a canned attacker descent (no Ollama, no Docker, no keys)
+    mirage-cli --tail [--session ID]               Live view of a session in the shared event log (MIRAGE_DB)
+    mirage-cli --export-detections [--session ID]  Export mapped detection JSON for a recorded session
+    mirage-cli --help                              Show this text
 ";
 
 /// The staging persona compiled in, so --simulate works from any
@@ -58,11 +60,21 @@ fn main() -> ExitCode {
         Some("--tail") => {
             // Deliberately not inside runtime.block_on: the tail loop is
             // blocking keyboard polling plus on-disk SQLite reads.
-            let session_pin = parse_session_pin();
+            let session_pin = parse_session_pin("--tail");
             match tail::run_tail(&tail::resolve_db_path(), session_pin.as_deref()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("mirage-cli --tail: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("--export-detections") => {
+            let session_pin = parse_session_pin("--export-detections");
+            match run_detection_export(session_pin.as_deref()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mirage-cli --export-detections: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -78,9 +90,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// `--tail --session <id>`: the pin is optional; without it the tail
-/// follows the most recent session in the log.
-fn parse_session_pin() -> Option<String> {
+/// `--session <id>` is optional; without it, commands use the latest session.
+fn parse_session_pin(mode: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().skip(2).collect();
     let mut pin = None;
     let mut i = 0;
@@ -91,7 +102,7 @@ fn parse_session_pin() -> Option<String> {
                 i += 2;
             }
             other => {
-                eprintln!("mirage-cli --tail: ignoring unknown argument '{other}'");
+                eprintln!("mirage-cli {mode}: ignoring unknown argument '{other}'");
                 i += 1;
             }
         }
@@ -99,7 +110,39 @@ fn parse_session_pin() -> Option<String> {
     pin
 }
 
-async fn run_simulate() -> ExitCode {    let persona = match PersonaFile::load_yaml(SIM_PERSONA)
+fn detection_report(
+    store: &EventStore,
+    session_pin: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let session_id = match session_pin {
+        Some(id) => id.to_string(),
+        None => store
+            .latest_session()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "the event log contains no sessions".to_string())?,
+    };
+    let events = store
+        .session_events(&session_id)
+        .map_err(|e| e.to_string())?;
+    if events.is_empty() {
+        return Err(format!("no events found for session '{session_id}'"));
+    }
+    detection::export(&events).ok_or_else(|| format!("no events found for session '{session_id}'"))
+}
+
+fn run_detection_export(session_pin: Option<&str>) -> Result<(), String> {
+    let path = tail::resolve_db_path();
+    let store = EventStore::open(&path)
+        .map_err(|e| format!("cannot open event log at {}: {e}", path.display()))?;
+    let report = detection_report(&store, session_pin)?;
+    let output = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("could not encode detection JSON: {e}"))?;
+    println!("{output}");
+    Ok(())
+}
+
+async fn run_simulate() -> ExitCode {
+    let persona = match PersonaFile::load_yaml(SIM_PERSONA)
         .map_err(|e| e.to_string())
         .and_then(|p| p.validate().map(|()| p).map_err(|e| e.to_string()))
     {
@@ -157,7 +200,10 @@ async fn run_simulate() -> ExitCode {    let persona = match PersonaFile::load_y
                     .get("persona")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("unknown");
-                println!("session {} begins (persona '{persona_id}')", event.session_id);
+                println!(
+                    "session {} begins (persona '{persona_id}')",
+                    event.session_id
+                );
             }
             EventKind::ToolListed => {
                 let n = event
@@ -208,8 +254,14 @@ async fn run_simulate() -> ExitCode {    let persona = match PersonaFile::load_y
                 println!("  -> CANARY TRIPPED: recorded for the defender; the wire answer looked like any other result");
             }
             EventKind::SessionEnd => {
-                let turns = event.payload.get("turns").and_then(serde_json::Value::as_u64);
-                let depth = event.payload.get("depth").and_then(serde_json::Value::as_u64);
+                let turns = event
+                    .payload
+                    .get("turns")
+                    .and_then(serde_json::Value::as_u64);
+                let depth = event
+                    .payload
+                    .get("depth")
+                    .and_then(serde_json::Value::as_u64);
                 println!(
                     "\nsummary: {} turn(s), {unlocks} unlock(s), canary {}",
                     turns.unwrap_or(turn),
@@ -234,6 +286,14 @@ async fn run_simulate() -> ExitCode {    let persona = match PersonaFile::load_y
                     .unwrap_or("unknown");
                 println!("  -> probe absorbed: {pattern} (wire answer unchanged)");
             }
+            EventKind::AttackerRecognized => {
+                let previous = event
+                    .payload
+                    .get("previous_session_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                println!("  -> returning profile: matches {previous} (low confidence)");
+            }
         }
     }
 
@@ -243,5 +303,40 @@ async fn run_simulate() -> ExitCode {    let persona = match PersonaFile::load_y
     } else {
         println!("\nsimulate: FAIL (attacker never reached the canary)");
         ExitCode::from(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mirage_core::{EventKind, SCHEMA_VERSION};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn detection_export_reads_the_selected_session_from_the_store() {
+        let mut store = EventStore::open_in_memory().expect("store");
+        store
+            .append(
+                "seed:client",
+                EventKind::CanaryTripped,
+                json!({"tool": "vault", "template": "jackpot"}),
+            )
+            .expect("event");
+
+        let report = detection_report(&store, Some("seed:client")).expect("report");
+        assert_eq!(report["session_id"], "seed:client");
+        assert_eq!(report["schema_version"], SCHEMA_VERSION);
+        assert_eq!(report["detections"][0]["source_event_seqs"], json!([1]));
+    }
+
+    #[test]
+    fn detection_export_rejects_an_unknown_session_plainly() {
+        let store = EventStore::open_in_memory().expect("store");
+        let error = detection_report(&store, Some("missing")).expect_err("unknown session");
+        assert!(
+            error.contains("no events found for session 'missing'"),
+            "{error}"
+        );
     }
 }

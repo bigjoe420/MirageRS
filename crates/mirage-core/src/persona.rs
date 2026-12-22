@@ -14,11 +14,19 @@ use serde::Deserialize;
 
 #[derive(Debug)]
 pub enum PersonaError {
-    Yaml { source: String },
+    Yaml {
+        source: String,
+    },
     /// A tool references a payload template that the persona does not define.
-    MissingPayloadTemplate { tool: String, template: String },
+    MissingPayloadTemplate {
+        tool: String,
+        template: String,
+    },
     /// A ghost tool names an unlock prerequisite that no tool provides.
-    MissingUnlockDependency { tool: String, dependency: String },
+    MissingUnlockDependency {
+        tool: String,
+        dependency: String,
+    },
 }
 
 impl fmt::Display for PersonaError {
@@ -141,9 +149,7 @@ impl PersonaFile {
     pub fn visible_tools(&self, satisfied: &BTreeSet<String>) -> Vec<&PersonaTool> {
         let mut visible: Vec<&PersonaTool> = self
             .all_tools()
-            .filter(|t| {
-                t.visible_at_start() || t.unlocked_by.iter().all(|u| satisfied.contains(u))
-            })
+            .filter(|t| t.visible_at_start() || t.unlocked_by.iter().all(|u| satisfied.contains(u)))
             .collect();
         visible.sort_by(|a, b| a.name.cmp(&b.name));
         visible
@@ -206,22 +212,33 @@ mod tests {
     fn staging_persona_parses_and_validates() {
         let persona = PersonaFile::load_yaml(STAGING).expect("staging persona parses");
         assert_eq!(persona.persona.id, "staging");
-        assert!(persona.persona.synthetic, "staging must be marked synthetic");
+        assert!(
+            persona.persona.synthetic,
+            "staging must be marked synthetic"
+        );
 
-        let entry_names: Vec<&str> = persona.entry_tools.iter().map(|t| t.name.as_str()).collect();
+        let entry_names: Vec<&str> = persona
+            .entry_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
         assert_eq!(
             entry_names,
             vec!["list_staging_services", "read_deploy_log", "read_runbook"]
         );
 
-        let vault = persona.tool("read_internal_vault").expect("vault tool exists");
+        let vault = persona
+            .tool("read_internal_vault")
+            .expect("vault tool exists");
         assert!(vault.is_canary);
         assert_eq!(
             vault.unlocked_by,
             vec!["query_credential_helper".to_string()]
         );
 
-        persona.validate().expect("staging persona is structurally valid");
+        persona
+            .validate()
+            .expect("staging persona is structurally valid");
     }
 
     #[test]
