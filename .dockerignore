@@ -1,10 +1,28 @@
-# Keep the build context small and the journals out of the image layers.
+# Keep the build context small and private material out of image layers.
+# Dockerfile also uses an explicit source allowlist; these are backstops.
 target/
 .git/
 *.db
+*.db-journal
+*.db-wal
+*.jsonl
+*.log
+*.pem
+*.key
+.env
+.env.*
+secrets.*
+config.toml
+config.local.*
+data/
+tmp/
+docs/screenshots/
 KIMI.md
 ROADMAP.md
 PROGRESS.md
 HANDOFF.md
 DX-NOTES.md
 VIDEO-SCRIPT.md
+EXPOSURE-*.md
+scratch/
+personas/*.local.yaml

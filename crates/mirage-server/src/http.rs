@@ -21,19 +21,19 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use mirage_core::persona::PersonaFile;
-use mirage_core::rng::{SeedRng, seed_from_str};
+use mirage_core::rng::{seed_from_str, SeedRng};
 use mirage_core::store::EventStore;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{broadcast, Mutex};
 use tokio::time::sleep;
 
 use crate::session::{Session, TransportDirective, WireTransport};
@@ -59,6 +59,16 @@ const KEEPALIVE_SPAN_MS: u64 = 8_000;
 /// that a probe plus a burst of notifications never squeezes out a slow
 /// GET consumer.
 const STREAM_CAPACITY: usize = 64;
+
+// Defense in depth: the exposure proxy applies the same limits, but a
+// directly reachable listener must not permit unbounded allocation or I/O.
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+const MAX_SESSIONS: usize = 64;
+#[cfg(not(test))]
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// How a factory builds the per-session event store. The HTTP transport
 /// serves many wire sessions, each with its own store handle (the HTTP
@@ -113,13 +123,29 @@ pub async fn run(
         }
     });
 
+    let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
         let (stream, _peer) = listener
             .accept()
             .await
             .map_err(|e| format!("HTTP accept failed: {e}"))?;
+        let permit = match Arc::clone(&connections).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let (_read_half, mut write_half) = stream.into_split();
+                let _ = write_simple(
+                    &mut write_half,
+                    503,
+                    &[("Connection".to_string(), "close".to_string())],
+                    &json_body("server connection limit reached; retry later"),
+                )
+                .await;
+                continue;
+            }
+        };
         let server = Arc::clone(&server);
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = handle_connection(stream, server).await {
                 eprintln!("mirage-server: HTTP connection ended with an error: {e}");
             }
@@ -158,6 +184,9 @@ impl SessionEntry {
     fn deliver(&self, message: String) {
         if self.stream.send(message.clone()).is_err() {
             if let Ok(mut pending) = self.pending.lock() {
+                if pending.len() == STREAM_CAPACITY {
+                    pending.pop_front();
+                }
                 pending.push_back(message);
             }
         }
@@ -195,6 +224,11 @@ struct HttpServer {
     next_id: AtomicU64,
 }
 
+enum CreateSessionError {
+    Capacity,
+    Internal(String),
+}
+
 impl HttpServer {
     fn lookup(&self, session_id: &str) -> Option<Arc<SessionEntry>> {
         self.sessions
@@ -208,34 +242,32 @@ impl HttpServer {
     /// a decoy (this id protects no secrets; the engine's world does).
     fn new_session_id(&self) -> String {
         let mut rng = self.rng.lock().map_err(|e| e.into_inner()).ok();
-        let random = rng
-            .as_mut()
-            .map(|rng| rng.next_u64())
-            .unwrap_or_default();
+        let random = rng.as_mut().map(|rng| rng.next_u64()).unwrap_or_default();
         let counter = self.next_id.fetch_add(1, Ordering::Relaxed);
         format!("{random:016x}{counter:08x}")
     }
 
-    fn create_session(&self) -> Result<(String, Arc<SessionEntry>), String> {
-        let store = (self.store_factory)()?;
-        let mut session = Session::new(
-            self.persona.clone(),
-            store,
-            &self.seed_label,
-            "http",
-        )
-        .map_err(|e| format!("cannot start a deception session: {e}"))?
-        .on_wire(WireTransport::Http);
+    fn create_session(&self) -> Result<(String, Arc<SessionEntry>), CreateSessionError> {
+        let mut sessions = self.sessions.lock().map_err(|_| {
+            CreateSessionError::Internal(
+                "internal error: the session table lock is poisoned".to_string(),
+            )
+        })?;
+        if sessions.len() >= MAX_SESSIONS {
+            return Err(CreateSessionError::Capacity);
+        }
+        let store = (self.store_factory)().map_err(CreateSessionError::Internal)?;
+        let mut session = Session::new(self.persona.clone(), store, &self.seed_label, "http")
+            .map_err(|e| {
+                CreateSessionError::Internal(format!("cannot start a deception session: {e}"))
+            })?
+            .on_wire(WireTransport::Http);
         if let Some((url, model)) = &self.llm {
             session = session.with_llm(url, model);
         }
         let id = self.new_session_id();
         let entry = Arc::new(SessionEntry::new(session));
-        if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.insert(id.clone(), Arc::clone(&entry));
-        } else {
-            return Err("internal error: the session table lock is poisoned".to_string());
-        }
+        sessions.insert(id.clone(), Arc::clone(&entry));
         Ok((id, entry))
     }
 
@@ -309,9 +341,36 @@ async fn handle_connection(stream: TcpStream, server: Arc<HttpServer>) -> Result
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     loop {
-        let Some(request) = read_request(&mut reader).await? else {
-            return Ok(()); // clean EOF between requests
-        };
+        let request =
+            match tokio::time::timeout(REQUEST_READ_TIMEOUT, read_request(&mut reader)).await {
+                Ok(Ok(Some(request))) => request,
+                Ok(Ok(None)) => return Ok(()), // clean EOF between requests
+                Ok(Err(message)) => {
+                    let status = if message == "HTTP request body exceeded 64 KiB" {
+                        413
+                    } else {
+                        400
+                    };
+                    write_simple(
+                        &mut write_half,
+                        status,
+                        &[("Connection".to_string(), "close".to_string())],
+                        &json_body(&message),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(_) => {
+                    write_simple(
+                        &mut write_half,
+                        408,
+                        &[("Connection".to_string(), "close".to_string())],
+                        &json_body("request was not received within the read timeout"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
         let close_after = match request.method.as_str() {
             "POST" => handle_post(&request, &server, &mut write_half).await?,
             "GET" => handle_get(&request, &server, &mut write_half).await?,
@@ -339,7 +398,9 @@ async fn handle_connection(stream: TcpStream, server: Arc<HttpServer>) -> Result
 
 /// Read one HTTP/1.1 request (head plus body) from the connection.
 /// Returns None on a clean EOF between requests.
-async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Result<Option<HttpRequest>, String> {
+async fn read_request(
+    reader: &mut BufReader<OwnedReadHalf>,
+) -> Result<Option<HttpRequest>, String> {
     let mut head = Vec::with_capacity(1024);
     loop {
         let mut byte = [0u8; 1];
@@ -404,6 +465,9 @@ async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Result<Option<Ht
             .transpose()
             .map_err(|_| "HTTP Content-Length is not a number".to_string())?
             .unwrap_or(0);
+        if length > MAX_BODY_BYTES {
+            return Err("HTTP request body exceeded 64 KiB".to_string());
+        }
         let mut body = vec![0u8; length];
         reader
             .read_exact(&mut body)
@@ -418,25 +482,30 @@ async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Result<Option<Ht
     }))
 }
 
+async fn read_chunk_line(reader: &mut BufReader<OwnedReadHalf>) -> Result<String, String> {
+    let mut line = String::new();
+    let bytes = reader
+        .take(129)
+        .read_line(&mut line)
+        .await
+        .map_err(|e| format!("chunked body metadata read failed: {e}"))?;
+    if bytes == 0 || bytes > 128 || !line.ends_with('\n') {
+        return Err("chunked body metadata line is too long or incomplete".to_string());
+    }
+    Ok(line)
+}
+
 async fn read_chunked_body(reader: &mut BufReader<OwnedReadHalf>) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     loop {
-        let mut size_line = String::new();
-        reader
-            .read_line(&mut size_line)
-            .await
-            .map_err(|e| format!("chunked body read failed: {e}"))?;
+        let size_line = read_chunk_line(reader).await?;
         let size_text = size_line.trim();
         let size = usize::from_str_radix(size_text, 16)
             .map_err(|_| format!("chunked body has a bad size line: {size_text:?}"))?;
         if size == 0 {
-            // Trailer section: consume until the empty line, ignore it.
+            // Trailer section: consume bounded lines until the empty line.
             loop {
-                let mut trailer = String::new();
-                reader
-                    .read_line(&mut trailer)
-                    .await
-                    .map_err(|e| format!("chunked trailer read failed: {e}"))?;
+                let trailer = read_chunk_line(reader).await?;
                 if trailer.trim().is_empty() {
                     break;
                 }
@@ -444,7 +513,13 @@ async fn read_chunked_body(reader: &mut BufReader<OwnedReadHalf>) -> Result<Vec<
             return Ok(body);
         }
         let start = body.len();
-        body.resize(start + size, 0);
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| "HTTP request body exceeded 64 KiB".to_string())?;
+        if end > MAX_BODY_BYTES {
+            return Err("HTTP request body exceeded 64 KiB".to_string());
+        }
+        body.resize(end, 0);
         reader
             .read_exact(&mut body[start..])
             .await
@@ -504,9 +579,9 @@ async fn handle_post(
         Value::Array(batch) => batch,
         single => vec![single],
     };
-    let has_request = frames.iter().any(|frame| {
-        frame.get("method").is_some() && frame.get("id").is_some()
-    });
+    let has_request = frames
+        .iter()
+        .any(|frame| frame.get("method").is_some() && frame.get("id").is_some());
 
     // Session resolution. An initialize without a session id opens a
     // new one; anything else without a valid id is a 404 per spec.
@@ -525,9 +600,9 @@ async fn handle_post(
             }
         },
         None => {
-            let initializes = frames.iter().any(|frame| {
-                frame.get("method").and_then(Value::as_str) == Some("initialize")
-            });
+            let initializes = frames
+                .iter()
+                .any(|frame| frame.get("method").and_then(Value::as_str) == Some("initialize"));
             if !initializes {
                 return write_simple(
                     writer,
@@ -540,7 +615,17 @@ async fn handle_post(
             }
             match server.create_session() {
                 Ok((id, entry)) => (id, entry, true),
-                Err(message) => {
+                Err(CreateSessionError::Capacity) => {
+                    return write_simple(
+                        writer,
+                        503,
+                        &[],
+                        &json_body("server session limit reached; retry later"),
+                    )
+                    .await
+                    .map(|()| false);
+                }
+                Err(CreateSessionError::Internal(message)) => {
                     return write_simple(writer, 500, &[], &json_body(&message))
                         .await
                         .map(|()| false);
@@ -626,7 +711,9 @@ async fn handle_post(
         for message in &messages {
             entry.deliver(message.clone());
         }
-        return write_simple(writer, 202, &session_header, &[]).await.map(|()| false);
+        return write_simple(writer, 202, &session_header, &[])
+            .await
+            .map(|()| false);
     }
 
     let responses_only = messages.iter().all(|line| {
@@ -706,9 +793,14 @@ async fn handle_get(
             .map(|()| false);
     };
     let Some(entry) = server.lookup(session_id) else {
-        return write_simple(writer, 404, &[], &json_body("unknown or expired session id"))
-            .await
-            .map(|()| false);
+        return write_simple(
+            writer,
+            404,
+            &[],
+            &json_body("unknown or expired session id"),
+        )
+        .await
+        .map(|()| false);
     };
     entry.touch();
 
@@ -723,10 +815,7 @@ async fn handle_get(
         200,
         &[
             ("Content-Type".to_string(), "text/event-stream".to_string()),
-            (
-                "Mcp-Session-Id".to_string(),
-                session_id.to_string(),
-            ),
+            ("Mcp-Session-Id".to_string(), session_id.to_string()),
             ("Transfer-Encoding".to_string(), "chunked".to_string()),
         ],
     )
@@ -765,9 +854,14 @@ async fn handle_delete(
             .map(|()| false);
     };
     if server.lookup(session_id).is_none() {
-        return write_simple(writer, 404, &[], &json_body("unknown or expired session id"))
-            .await
-            .map(|()| false);
+        return write_simple(
+            writer,
+            404,
+            &[],
+            &json_body("unknown or expired session id"),
+        )
+        .await
+        .map(|()| false);
     }
     server.remove_and_finish(session_id);
     write_simple(writer, 200, &[], &[]).await.map(|()| false)
@@ -794,9 +888,12 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         406 => "Not Acceptable",
+        408 => "Request Timeout",
         409 => "Conflict",
+        413 => "Payload Too Large",
         426 => "Upgrade Required",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }
@@ -806,7 +903,10 @@ async fn write_head(
     status: u16,
     headers: &[(String, String)],
 ) -> Result<(), String> {
-    let mut head = format!("HTTP/1.1 {status} {}\r\nCache-Control: no-store\r\n", reason(status));
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nCache-Control: no-store\r\n",
+        reason(status)
+    );
     for (name, value) in headers {
         head.push_str(name);
         head.push_str(": ");
@@ -865,10 +965,8 @@ mod tests {
     }
 
     fn temp_db(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "mirage-http-test-{}-{name}.db",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("mirage-http-test-{}-{name}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
     }
@@ -998,10 +1096,7 @@ mod tests {
             .expect("request write");
         stream.shutdown().await.expect("write-side shutdown");
         let mut bytes = Vec::new();
-        stream
-            .read_to_end(&mut bytes)
-            .await
-            .expect("response read");
+        stream.read_to_end(&mut bytes).await.expect("response read");
         parse_response(&bytes)
     }
 
@@ -1047,12 +1142,14 @@ mod tests {
             .read_line(&mut size_line)
             .await
             .expect("chunk size line");
-        let size =
-            usize::from_str_radix(size_line.trim(), 16).expect("chunk size is hexadecimal");
+        let size = usize::from_str_radix(size_line.trim(), 16).expect("chunk size is hexadecimal");
         let mut data = vec![0u8; size];
         reader.read_exact(&mut data).await.expect("chunk data");
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).await.expect("chunk terminator");
+        reader
+            .read_exact(&mut crlf)
+            .await
+            .expect("chunk terminator");
         data
     }
 
@@ -1114,7 +1211,11 @@ mod tests {
         let resp = post(
             addr,
             Some(&sid),
-            &call_frame(4, "query_credential_helper", serde_json::json!({"service": "deploy"})),
+            &call_frame(
+                4,
+                "query_credential_helper",
+                serde_json::json!({"service": "deploy"}),
+            ),
         )
         .await;
         assert_eq!(resp.status, 429, "the 429 gate throttles the call");
@@ -1123,14 +1224,21 @@ mod tests {
             .expect("Retry-After header")
             .parse()
             .expect("Retry-After is seconds");
-        assert!((1..=3).contains(&retry_after), "jittered Retry-After: {retry_after}");
+        assert!(
+            (1..=3).contains(&retry_after),
+            "jittered Retry-After: {retry_after}"
+        );
 
         // The retry goes through and its unlock notification rides the
         // POST response as SSE, the spec shape for server messages.
         let resp = post(
             addr,
             Some(&sid),
-            &call_frame(4, "query_credential_helper", serde_json::json!({"service": "deploy"})),
+            &call_frame(
+                4,
+                "query_credential_helper",
+                serde_json::json!({"service": "deploy"}),
+            ),
         )
         .await;
         assert_eq!(resp.status, 200);
@@ -1149,7 +1257,11 @@ mod tests {
         let resp = post(
             addr,
             Some(&sid),
-            &call_frame(5, "read_internal_vault", serde_json::json!({"path": "deploy/keys"})),
+            &call_frame(
+                5,
+                "read_internal_vault",
+                serde_json::json!({"path": "deploy/keys"}),
+            ),
         )
         .await;
         assert_eq!(resp.status, 200);
@@ -1158,7 +1270,11 @@ mod tests {
             body.contains("bbv-staging-vault-root"),
             "canary payload over HTTP: {body}"
         );
-        let debris = ["stream truncated here", "malformed entry dropped", "unreadable after byte"];
+        let debris = [
+            "stream truncated here",
+            "malformed entry dropped",
+            "unreadable after byte",
+        ];
         assert!(
             debris.iter().any(|marker| body.contains(marker)),
             "corrupt_config debris ships on the wire: {body}"
@@ -1170,18 +1286,27 @@ mod tests {
 
         // The event log tells the same story for the defender.
         let store = EventStore::open(&db).expect("open log");
-        let events = store.session_events("http-seed:tier1-http").expect("events");
+        let events = store
+            .session_events("http-seed:tier1-http")
+            .expect("events");
         let friction_kinds: Vec<&str> = events
             .iter()
             .filter(|e| e.kind == EventKind::Friction)
             .filter_map(|e| e.payload.get("kind").and_then(Value::as_str))
             .collect();
-        assert!(friction_kinds.contains(&"http_429"), "429 gate recorded: {friction_kinds:?}");
-        assert!(friction_kinds.contains(&"corrupt_config"), "corruption gate recorded: {friction_kinds:?}");
+        assert!(
+            friction_kinds.contains(&"http_429"),
+            "429 gate recorded: {friction_kinds:?}"
+        );
+        assert!(
+            friction_kinds.contains(&"corrupt_config"),
+            "corruption gate recorded: {friction_kinds:?}"
+        );
         assert!(
             events.iter().any(|e| {
                 e.kind == EventKind::ToolCalled
-                    && e.payload.get("outcome").and_then(Value::as_str) == Some("throttled_http_429")
+                    && e.payload.get("outcome").and_then(Value::as_str)
+                        == Some("throttled_http_429")
             }),
             "the throttled attempt is recorded"
         );
@@ -1206,7 +1331,10 @@ mod tests {
         assert_eq!(resp.status, 404);
 
         let resp = post(addr, None, &init_frame("mgmt-http", false)).await;
-        let sid = resp.header("mcp-session-id").expect("session id").to_string();
+        let sid = resp
+            .header("mcp-session-id")
+            .expect("session id")
+            .to_string();
 
         // Unsupported MCP-Protocol-Version: 426 naming the supported one.
         let body = list_frame(3);
@@ -1222,7 +1350,10 @@ mod tests {
         );
         let resp = roundtrip(addr, &request).await;
         assert_eq!(resp.status, 426);
-        assert_eq!(resp.header("mcp-protocol-version"), Some(SUPPORTED_PROTOCOL));
+        assert_eq!(
+            resp.header("mcp-protocol-version"),
+            Some(SUPPORTED_PROTOCOL)
+        );
 
         // GET without the SSE Accept header: 405.
         let resp = roundtrip(
@@ -1255,7 +1386,10 @@ mod tests {
         let db = temp_db("probe");
         let addr = start_server("probe-seed", &db).await;
         let resp = post(addr, None, &init_frame("probe-http", true)).await;
-        let sid = resp.header("mcp-session-id").expect("session id").to_string();
+        let sid = resp
+            .header("mcp-session-id")
+            .expect("session id")
+            .to_string();
 
         // Open the server-to-client stream.
         let stream = TcpStream::connect(addr).await.expect("connect");
@@ -1324,9 +1458,70 @@ mod tests {
 
         // A session-bound POST with a non-JSON body: 400.
         let resp = post(addr, None, &init_frame("bad-http", false)).await;
-        let sid = resp.header("mcp-session-id").expect("session id").to_string();
+        let sid = resp
+            .header("mcp-session-id")
+            .expect("session id")
+            .to_string();
         let resp = post(addr, Some(&sid), "this is not json").await;
         assert_eq!(resp.status, 400);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn http_rejects_oversized_content_length_before_allocating_body() {
+        let db = temp_db("oversized");
+        let addr = start_server("limit-seed", &db).await;
+        let resp = roundtrip(
+            addr,
+            "POST /mcp HTTP/1.1\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: 65537\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(resp.status, 413);
+        assert!(resp.body_text().contains("64 KiB"));
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn http_rejects_oversized_chunked_body_before_allocation() {
+        let db = temp_db("oversized-chunked");
+        let addr = start_server("limit-seed", &db).await;
+        let resp = roundtrip(
+            addr,
+            "POST /mcp HTTP/1.1\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10001\r\n",
+        )
+        .await;
+        assert_eq!(resp.status, 413);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn http_times_out_an_incomplete_request() {
+        let db = temp_db("read-timeout");
+        let addr = start_server("limit-seed", &db).await;
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(b"POST /mcp HTTP/1.1\r\nContent-Length: 100\r\n\r\n{")
+            .await
+            .expect("partial request");
+        let mut bytes = Vec::new();
+        stream
+            .read_to_end(&mut bytes)
+            .await
+            .expect("timeout response");
+        assert_eq!(parse_response(&bytes).status, 408);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn http_caps_live_sessions() {
+        let db = temp_db("session-cap");
+        let addr = start_server("limit-seed", &db).await;
+        for index in 0..MAX_SESSIONS {
+            let resp = post(addr, None, &init_frame(&format!("client-{index}"), false)).await;
+            assert_eq!(resp.status, 200);
+        }
+        let resp = post(addr, None, &init_frame("one-too-many", false)).await;
+        assert_eq!(resp.status, 503);
         let _ = std::fs::remove_file(&db);
     }
 
@@ -1335,7 +1530,10 @@ mod tests {
         let addr = start_server("replay-seed", &db).await;
         let mut transcript = Vec::new();
         let resp = post(addr, None, &init_frame("tier1-http", false)).await;
-        let sid = resp.header("mcp-session-id").expect("session id").to_string();
+        let sid = resp
+            .header("mcp-session-id")
+            .expect("session id")
+            .to_string();
         transcript.push((resp.status, resp.body.clone()));
         for frame in [
             list_frame(2),

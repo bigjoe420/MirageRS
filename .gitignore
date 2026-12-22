@@ -6,6 +6,7 @@ HANDOFF.md
 DX-NOTES.md
 VIDEO-SCRIPT.md
 EXPOSURE-SCOPING.md
+EXPOSURE-RUNBOOK.md
 
 # ---- Secrets and local configuration ----
 .env
@@ -46,3 +47,6 @@ data/
 *.db-journal
 *.db-wal
 *.jsonl
+
+# ---- Generated deployment worlds: local only, never committed ----
+personas/*.local.yaml

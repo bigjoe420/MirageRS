@@ -59,9 +59,9 @@ qwen2.5:7b, and a few pull retries for the model). This measures
 immersion and dwell mechanics in a lab, not real-world protection: the
 environment is the fake part.
 
-Honest limits: personas are static development fixtures; the
-anti-fingerprinting procedural generator and the honeypot-detection
-robustness suite are not landed yet.
+Honest limits: personas are static development fixtures, and the
+anti-fingerprinting procedural generator is not landed yet. ARTEX never
+tripped the decoy canary, and no live Thinkst callback has been tested.
 The design contract lives in [docs/CONCEPT.md](docs/CONCEPT.md). Nothing
 in this repository attacks back: MirageRS is strictly passive deception
 inside your own boundary.
@@ -88,6 +88,10 @@ bash tools/tier1-http-smoke.sh ./target/debug/mirage-server
 # Live operator view of a session in the shared event log (q quits).
 MIRAGE_DB=/path/to/mirage.db ./target/debug/mirage-cli --tail
 
+# Deterministic JSON detection content for the latest recorded session.
+# Add --session ID to select a specific session.
+MIRAGE_DB=/path/to/mirage.db ./target/debug/mirage-cli --export-detections
+
 # Tier 2 red team: a local model attacks the decoy; scoreboard lands
 # in target/bench/. Needs Ollama serving qwen2.5:3b (or set
 # MIRAGE_ATTACKER_MODEL) plus MIRAGE_LLM_URL/MIRAGE_LLM_MODEL if the
@@ -96,12 +100,49 @@ MIRAGE_DB=/path/to/mirage.db ./target/debug/mirage-cli --tail
     --bench --runs 3 --models qwen2.5:3b --out target/bench
 ```
 
+Detection export maps registry polling to MITRE ATT&CK T1046 and OWASP
+ASI04, and canary payload access to T1552. Each detection cites its source
+event sequence numbers and confidence without copying raw payloads. ASI05
+is explicitly `not_observable`: current telemetry contains no caller-side
+code-execution evidence, so the export never infers execution from a tool
+call or canary trip.
+
+Multi-session memory v1 recognizes a returning profile when the client
+name and first successful tool-call grammar match an earlier session in
+the same event log. It records one `AttackerRecognized` event containing
+the earlier session ID and `low` confidence. These signals can collide or
+be spoofed, so this is not human identification or unique attacker
+attribution.
+
+Adaptive strategy v1 makes that returning-profile match replayable and
+useful. A prior session with at most 2 turns selects `recover_dwell` and
+75% friction; 6 or more turns selects `increase_dwell` and 125% friction;
+anything between selects `rotate_lures` with unchanged friction. A
+current-seed-derived offset rotates the normally selected payload variant
+without consuming extra randomness. Latency and HTTP 429 values scale,
+while corrupt-config artifact counts do not. The selected posture is
+recorded inside `AttackerRecognized`. First-time profiles keep the
+baseline posture and byte-identical behavior. These are deterministic
+telemetry-driven rules, not machine learning.
+
 Useful environment overrides (see `.env.example` for the full list):
 `MIRAGE_SEED` picks the session seed, `MIRAGE_DB` sets the event log
 path (defaults to a file in the system temp directory),
 `MIRAGE_PERSONA` points at a different persona YAML, and
 `MIRAGE_HTTP_BIND` sets the listen address for `mirage-server http`
-(default `127.0.0.1:9377`).
+(default `127.0.0.1:9377`). The HTTP listener independently caps request
+bodies at 64 KiB, headers at 16 KiB, request reads at 15 seconds, open
+connections at 64, and live sessions at 64. Internet deployment still
+requires a TLS reverse proxy for per-source limits and peer-address logs;
+the loopback default is not a public-exposure configuration.
+
+Set `THINKST_CANARY_URL` to a token created in your own Thinkst account
+to append it to the persona's designated jackpot payload. MirageRS never
+contacts Thinkst itself. A later token activation produces the callback
+through Thinkst, while the local `CanaryTripped` event records only the
+provider name, not the token URL. Leave the variable empty or unset for
+the original deterministic payload. No live Thinkst callback has been
+exercised in the lab.
 
 ## Planned quickstart
 
