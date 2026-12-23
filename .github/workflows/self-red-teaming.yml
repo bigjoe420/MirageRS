@@ -36,6 +36,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: 1.100.0
+          components: clippy
       - name: Enforce immutable CI and lab dependencies
         run: python3 tools/test_supply_chain.py
       - name: Run the workspace test suite

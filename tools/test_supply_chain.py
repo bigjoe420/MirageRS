@@ -27,6 +27,11 @@ class SupplyChainPolicyTests(unittest.TestCase):
                 f"{action} must use a full commit SHA, not a movable ref",
             )
         self.assertEqual(workflow.count("toolchain: 1.100.0"), 2)
+        self.assertIn(
+            "toolchain: 1.100.0\n          components: clippy",
+            workflow,
+            "the gate job must install the Clippy component it invokes",
+        )
 
     def test_ci_uses_pinned_ollama_image_not_installer_script(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
