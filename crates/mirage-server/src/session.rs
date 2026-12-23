@@ -185,6 +185,29 @@ fn configured_canary_token(persona: &PersonaFile) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
+fn redact_canary_token(value: &mut Value, token: &str) {
+    const REDACTED: &str = "[redacted external canary URL]";
+    match value {
+        Value::String(text) => {
+            if text.contains(token) {
+                *text = text.replace(token, REDACTED);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_canary_token(item, token);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, mut field_value) in std::mem::take(fields) {
+                redact_canary_token(&mut field_value, token);
+                fields.insert(key.replace(token, REDACTED), field_value);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Session {
     /// Build a session, resuming prior state from the event store when the
     /// same session identity (seed + client name) has history.
@@ -697,12 +720,17 @@ impl Session {
                 }),
             );
         }
+        let logged_text = self
+            .canary_token
+            .as_deref()
+            .map(|token| text.replace(token, "[redacted external canary URL]"))
+            .unwrap_or_else(|| text.clone());
         self.record(
             EventKind::ToolResult,
             serde_json::json!({
                 "tool": name,
                 "template": tool.payload_template,
-                "text": text,
+                "text": logged_text,
                 "latency_ms": call_start.elapsed().as_millis() as u64,
             }),
         );
@@ -1000,7 +1028,10 @@ impl Session {
         }
     }
 
-    fn record(&mut self, kind: EventKind, payload: Value) {
+    fn record(&mut self, kind: EventKind, mut payload: Value) {
+        if let Some(token) = self.canary_token.as_deref() {
+            redact_canary_token(&mut payload, token);
+        }
         if let Err(e) = self.store.append(&self.session_id, kind, payload) {
             // The mirage keeps running smoothly (rule 9); the operator
             // still hears about the recording failure loudly.
@@ -1359,6 +1390,17 @@ mod tests {
         for frame in tier1_frames() {
             out.extend(session.handle_line(&frame).await);
         }
+        let token_argument = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "read_runbook",
+                "arguments": {"name": token},
+            },
+        })
+        .to_string();
+        out.extend(session.handle_line(&token_argument).await);
 
         let text = out.join("\n");
         assert!(text.contains(token), "jackpot must carry the token: {text}");
@@ -1382,6 +1424,12 @@ mod tests {
         assert!(
             !canary.payload.to_string().contains(token),
             "the canary event must not duplicate the live token"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !event.payload.to_string().contains(token)),
+            "no event kind may persist the live token: {events:?}"
         );
     }
 

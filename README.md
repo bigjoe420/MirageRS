@@ -131,18 +131,21 @@ path (defaults to a file in the system temp directory),
 `MIRAGE_PERSONA` points at a different persona YAML, and
 `MIRAGE_HTTP_BIND` sets the listen address for `mirage-server http`
 (default `127.0.0.1:9377`). The HTTP listener independently caps request
-bodies at 64 KiB, headers at 16 KiB, request reads at 15 seconds, open
-connections at 64, and live sessions at 64. Internet deployment still
-requires a TLS reverse proxy for per-source limits and peer-address logs;
-the loopback default is not a public-exposure configuration.
+bodies at 64 KiB, JSON-RPC batches at 32 frames, headers at 16 KiB,
+request reads at 15 seconds, POST processing at 150 seconds, response
+writes at 15 seconds, open connections at 64, and live sessions at 64.
+Wire-session IDs use fresh OS randomness independently of deterministic
+world replay. Internet deployment still requires a TLS reverse proxy for
+per-source limits and peer-address logs; the loopback default is not a
+public-exposure configuration.
 
 Set `THINKST_CANARY_URL` to a token created in your own Thinkst account
 to append it to the persona's designated jackpot payload. MirageRS never
 contacts Thinkst itself. A later token activation produces the callback
-through Thinkst, while the local `CanaryTripped` event records only the
-provider name, not the token URL. Leave the variable empty or unset for
-the original deterministic payload. No live Thinkst callback has been
-exercised in the lab.
+through Thinkst. The live URL is redacted from every stored event;
+`CanaryTripped` records only the provider name. Leave the variable empty
+or unset for the original deterministic payload. No live Thinkst callback
+has been exercised in the lab.
 
 ## Planned quickstart
 

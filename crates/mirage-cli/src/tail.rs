@@ -128,6 +128,20 @@ fn tail_loop(
     }
 }
 
+/// Render attacker-controlled text as inert, single-line terminal content.
+/// Ordinary Unicode stays readable; terminal and bidi controls become visible escapes.
+fn sanitize_terminal(text: &str) -> String {
+    let mut safe = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            safe.extend(ch.escape_default());
+        } else {
+            safe.push(ch);
+        }
+    }
+    safe
+}
+
 fn draw(lines: &[String], interactive: bool) -> Result<(), String> {
     let mut out = io::stdout();
     if interactive {
@@ -297,6 +311,9 @@ pub fn render_view(session_id: &str, events: &[Event], elapsed: Duration) -> Vec
     }
     lines.push("[q] quit".to_string());
     lines
+        .into_iter()
+        .map(|line| sanitize_terminal(&line))
+        .collect()
 }
 
 fn payload_str(payload: &serde_json::Value, key: &str, default: &str) -> String {
@@ -488,5 +505,45 @@ mod tests {
             body.contains("PROBE ABSORBED: malformed_query (x1); wire answer unchanged"),
             "{body}"
         );
+    }
+
+    #[test]
+    fn terminal_controls_and_bidi_marks_are_visibly_escaped() {
+        let hostile = "color:\u{1b}[31m clipboard:\u{1b}]52;c;Zm9v\u{7} return:\r bidi:\u{202e} newline:\n tab:\t safe: café";
+        let safe = sanitize_terminal(hostile);
+
+        assert!(!safe.contains('\u{1b}'));
+        assert!(!safe.contains('\r'));
+        assert!(!safe.contains('\n'));
+        assert!(!safe.contains('\t'));
+        assert!(!safe.contains('\u{202e}'));
+        assert!(safe.contains("\\u{1b}[31m"));
+        assert!(safe.contains("\\r"));
+        assert!(safe.contains("\\n"));
+        assert!(safe.contains("\\t"));
+        assert!(safe.contains("\\u{202e}"));
+        assert!(
+            safe.contains("safe: café"),
+            "ordinary Unicode stays readable: {safe}"
+        );
+
+        let events = vec![
+            event(
+                1,
+                EventKind::ToolCalled,
+                json!({"tool": "hostile", "arguments": {"name": hostile}}),
+            ),
+            event(2, EventKind::ToolResult, json!({"text": hostile})),
+        ];
+        let rendered = render_view("hostile\u{1b}[2j", &events, Duration::ZERO).join("\n");
+        assert!(
+            !rendered.contains('\u{1b}'),
+            "rendered frame retains ESC: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains('\u{202e}'),
+            "rendered frame retains bidi override"
+        );
+        assert!(rendered.contains("safe: café"));
     }
 }

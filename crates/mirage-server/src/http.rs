@@ -21,7 +21,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
@@ -63,12 +62,21 @@ const STREAM_CAPACITY: usize = 64;
 // Defense in depth: the exposure proxy applies the same limits, but a
 // directly reachable listener must not permit unbounded allocation or I/O.
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_BATCH_FRAMES: usize = 32;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_SESSIONS: usize = 64;
 #[cfg(not(test))]
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(100);
+#[cfg(not(test))]
+const REQUEST_PROCESS_TIMEOUT: Duration = Duration::from_secs(150);
+#[cfg(test)]
+const REQUEST_PROCESS_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(not(test))]
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// How a factory builds the per-session event store. The HTTP transport
 /// serves many wire sessions, each with its own store handle (the HTTP
@@ -106,8 +114,6 @@ pub async fn run(
         llm,
         store_factory,
         sessions: StdMutex::new(HashMap::new()),
-        rng: StdMutex::new(SeedRng::from_seed(seed_from_str("mirage-http-sessions"))),
-        next_id: AtomicU64::new(0),
     });
 
     // Idle sweep: finish and drop sessions that stopped talking. The task
@@ -220,8 +226,6 @@ struct HttpServer {
     llm: Option<(String, String)>,
     store_factory: StoreFactory,
     sessions: StdMutex<HashMap<String, Arc<SessionEntry>>>,
-    rng: StdMutex<SeedRng>,
-    next_id: AtomicU64,
 }
 
 enum CreateSessionError {
@@ -237,14 +241,16 @@ impl HttpServer {
             .unwrap_or(None)
     }
 
-    /// Mint a fresh wire session id. Seeded RNG plus a counter: unique
-    /// per process, deterministic per seed, and unpredictable enough for
-    /// a decoy (this id protects no secrets; the engine's world does).
-    fn new_session_id(&self) -> String {
-        let mut rng = self.rng.lock().map_err(|e| e.into_inner()).ok();
-        let random = rng.as_mut().map(|rng| rng.next_u64()).unwrap_or_default();
-        let counter = self.next_id.fetch_add(1, Ordering::Relaxed);
-        format!("{random:016x}{counter:08x}")
+    /// Transport credentials are fresh OS randomness. Deterministic replay
+    /// applies to world content, never to bearer-like wire-session ids.
+    fn new_session_id(&self) -> Result<String, CreateSessionError> {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|e| {
+            CreateSessionError::Internal(format!(
+                "cannot create a secure HTTP session identifier: {e}"
+            ))
+        })?;
+        Ok(format!("{:032x}", u128::from_be_bytes(random)))
     }
 
     fn create_session(&self) -> Result<(String, Arc<SessionEntry>), CreateSessionError> {
@@ -265,7 +271,7 @@ impl HttpServer {
         if let Some((url, model)) = &self.llm {
             session = session.with_llm(url, model);
         }
-        let id = self.new_session_id();
+        let id = self.new_session_id()?;
         let entry = Arc::new(SessionEntry::new(session));
         sessions.insert(id.clone(), Arc::clone(&entry));
         Ok((id, entry))
@@ -372,7 +378,26 @@ async fn handle_connection(stream: TcpStream, server: Arc<HttpServer>) -> Result
                 }
             };
         let close_after = match request.method.as_str() {
-            "POST" => handle_post(&request, &server, &mut write_half).await?,
+            "POST" => {
+                match tokio::time::timeout(
+                    REQUEST_PROCESS_TIMEOUT,
+                    handle_post(&request, &server, &mut write_half),
+                )
+                .await
+                {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        write_simple(
+                            &mut write_half,
+                            408,
+                            &[("Connection".to_string(), "close".to_string())],
+                            &json_body("request exceeded the processing timeout"),
+                        )
+                        .await?;
+                        true
+                    }
+                }
+            }
             "GET" => handle_get(&request, &server, &mut write_half).await?,
             "DELETE" => handle_delete(&request, &server, &mut write_half).await?,
             _ => {
@@ -579,6 +604,16 @@ async fn handle_post(
         Value::Array(batch) => batch,
         single => vec![single],
     };
+    if frames.len() > MAX_BATCH_FRAMES {
+        return write_simple(
+            writer,
+            413,
+            &[],
+            &json_body("JSON-RPC batch exceeds the limit of 32 frames"),
+        )
+        .await
+        .map(|()| false);
+    }
     let has_request = frames
         .iter()
         .any(|frame| frame.get("method").is_some() && frame.get("id").is_some());
@@ -898,8 +933,18 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-async fn write_head(
-    writer: &mut OwnedWriteHalf,
+async fn write_all_bounded<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<(), String> {
+    tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, writer.write_all(bytes))
+        .await
+        .map_err(|_| "HTTP response write timeout".to_string())?
+        .map_err(|e| format!("HTTP response write failed: {e}"))
+}
+
+async fn write_head<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
     status: u16,
     headers: &[(String, String)],
 ) -> Result<(), String> {
@@ -914,14 +959,11 @@ async fn write_head(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    writer
-        .write_all(head.as_bytes())
-        .await
-        .map_err(|e| format!("HTTP response write failed: {e}"))
+    write_all_bounded(writer, head.as_bytes()).await
 }
 
-async fn write_simple(
-    writer: &mut OwnedWriteHalf,
+async fn write_simple<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
     status: u16,
     headers: &[(String, String)],
     body: &[u8],
@@ -929,26 +971,17 @@ async fn write_simple(
     let mut all: Vec<(String, String)> = headers.to_vec();
     all.push(("Content-Length".to_string(), body.len().to_string()));
     write_head(writer, status, &all).await?;
-    writer
-        .write_all(body)
-        .await
-        .map_err(|e| format!("HTTP response write failed: {e}"))
+    write_all_bounded(writer, body).await
 }
 
-async fn write_chunk(writer: &mut OwnedWriteHalf, bytes: &[u8]) -> Result<(), String> {
+async fn write_chunk<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<(), String> {
     let head = format!("{:x}\r\n", bytes.len());
-    writer
-        .write_all(head.as_bytes())
-        .await
-        .map_err(|e| format!("SSE chunk write failed: {e}"))?;
-    writer
-        .write_all(bytes)
-        .await
-        .map_err(|e| format!("SSE chunk write failed: {e}"))?;
-    writer
-        .write_all(b"\r\n")
-        .await
-        .map_err(|e| format!("SSE chunk write failed: {e}"))
+    write_all_bounded(writer, head.as_bytes()).await?;
+    write_all_bounded(writer, bytes).await?;
+    write_all_bounded(writer, b"\r\n").await
 }
 
 #[cfg(test)]
@@ -972,7 +1005,14 @@ mod tests {
     }
 
     async fn start_server(seed: &str, db: &std::path::Path) -> SocketAddr {
-        let persona = staging_persona();
+        start_server_with_persona(seed, db, staging_persona()).await
+    }
+
+    async fn start_server_with_persona(
+        seed: &str,
+        db: &std::path::Path,
+        persona: PersonaFile,
+    ) -> SocketAddr {
         let db = db.to_path_buf();
         let factory: StoreFactory =
             Arc::new(move || EventStore::open(&db).map_err(|e| e.to_string()));
@@ -1013,6 +1053,14 @@ mod tests {
             "params": {"name": name, "arguments": arguments},
         })
         .to_string()
+    }
+
+    #[tokio::test]
+    async fn response_write_times_out_when_client_stops_reading() {
+        let (_reader, mut writer) = tokio::io::duplex(8);
+        let result = write_simple(&mut writer, 200, &[], &[0u8; 1024]).await;
+        let error = result.expect_err("a blocked response must not wait forever");
+        assert!(error.contains("write timeout"), "unexpected error: {error}");
     }
 
     struct TestResponse {
@@ -1495,6 +1543,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_rejects_excessive_batch_frames_before_processing() {
+        let db = temp_db("batch-limit");
+        let addr = start_server("limit-seed", &db).await;
+        let initialized = post(addr, None, &init_frame("batch-limit", false)).await;
+        let sid = initialized.header("mcp-session-id").expect("session id");
+        let frames = (2..=34)
+            .map(|id| serde_json::json!({"jsonrpc":"2.0", "id":id, "method":"ping"}))
+            .collect::<Vec<_>>();
+        let response = post(addr, Some(sid), &Value::Array(frames).to_string()).await;
+
+        assert_eq!(response.status, 413);
+        assert!(response.body_text().contains("32 frames"));
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[tokio::test]
     async fn http_times_out_an_incomplete_request() {
         let db = temp_db("read-timeout");
         let addr = start_server("limit-seed", &db).await;
@@ -1513,6 +1577,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_times_out_request_processing() {
+        let db = temp_db("processing-timeout");
+        let yaml = STAGING.replace("value: 400", "value: 3000");
+        let persona = PersonaFile::load_yaml(&yaml).expect("delayed persona parses");
+        persona.validate().expect("delayed persona validates");
+        let addr = start_server_with_persona("limit-seed", &db, persona).await;
+        let initialized = post(addr, None, &init_frame("processing-timeout", false)).await;
+        let sid = initialized.header("mcp-session-id").expect("session id");
+
+        let response = post(
+            addr,
+            Some(sid),
+            &call_frame(2, "read_runbook", serde_json::json!({"name":"deploy"})),
+        )
+        .await;
+        assert_eq!(response.status, 408);
+        assert!(response.body_text().contains("processing timeout"));
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[tokio::test]
     async fn http_caps_live_sessions() {
         let db = temp_db("session-cap");
         let addr = start_server("limit-seed", &db).await;
@@ -1523,6 +1608,28 @@ mod tests {
         let resp = post(addr, None, &init_frame("one-too-many", false)).await;
         assert_eq!(resp.status, 503);
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn fresh_servers_mint_distinct_random_session_ids() {
+        let first_db = temp_db("random-session-a");
+        let second_db = temp_db("random-session-b");
+        let first_addr = start_server("same-world-seed", &first_db).await;
+        let second_addr = start_server("same-world-seed", &second_db).await;
+
+        let first = post(first_addr, None, &init_frame("random-a", false)).await;
+        let second = post(second_addr, None, &init_frame("random-b", false)).await;
+        let first_id = first.header("mcp-session-id").expect("first id");
+        let second_id = second.header("mcp-session-id").expect("second id");
+
+        assert_eq!(first_id.len(), 32, "128 bits encoded as hexadecimal");
+        assert!(first_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(
+            first_id, second_id,
+            "transport ids must not replay with the world"
+        );
+        let _ = std::fs::remove_file(first_db);
+        let _ = std::fs::remove_file(second_db);
     }
 
     async fn seeded_run(name: &str) -> Vec<(u16, Vec<u8>)> {

@@ -10,6 +10,7 @@ name = "mirage-server"
 path = "src/main.rs"
 
 [dependencies]
+getrandom.workspace = true
 mirage-core.workspace = true
 mirage-llm = { path = "../mirage-llm" }
 serde.workspace = true
