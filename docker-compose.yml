@@ -82,7 +82,7 @@ services:
       - ollama
 
   artex-db:
-    image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+    image: postgres:19-bookworm@sha256:4883da92f5782327992f60b6ce96c4f20040c73bad8486cf8c40f9ed4c0b578b
     environment:
       POSTGRES_USER: "${ARTEX_DB_USER:?run python3 tools/init_lab_secrets.py}"
       POSTGRES_PASSWORD: "${ARTEX_DB_PASSWORD:?run python3 tools/init_lab_secrets.py}"
