@@ -29,11 +29,15 @@ concurrency:
 jobs:
   gate:
     name: build, test, clippy
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: 1.100.0
+      - name: Enforce immutable CI and lab dependencies
+        run: python3 tools/test_supply_chain.py
       - name: Run the workspace test suite
         run: cargo test --workspace
       - name: Enforce the zero-warning clippy bar
@@ -41,28 +45,30 @@ jobs:
 
   red-team:
     name: attacker bench vs the decoy (qwen2.5:3b)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: gate
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install and start Ollama
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: 1.100.0
+      - name: Start the pinned Ollama container
         run: |
-          curl -fsSL https://ollama.com/install.sh | sudo sh
-          nohup ollama serve > /tmp/ollama.log 2>&1 &
+          docker run --detach --name ollama --network host \
+            ollama/ollama@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d
           for i in $(seq 1 60); do
-            if curl -s http://127.0.0.1:11434/api/tags > /dev/null 2>&1; then
+            if curl --fail --silent http://127.0.0.1:11434/api/tags > /dev/null 2>&1; then
               echo "ollama is serving"
               exit 0
             fi
             sleep 2
           done
           echo "ollama did not start; last log lines:" >&2
-          tail -20 /tmp/ollama.log >&2
+          docker logs --tail 20 ollama >&2
           exit 1
       - name: Pull the attacker and paraphraser model
-        run: ollama pull qwen2.5:3b
+        run: docker exec ollama ollama pull qwen2.5:3b
       - name: Build the workspace
         run: cargo build --workspace
       - name: Run the red-team bench

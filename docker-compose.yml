@@ -59,7 +59,7 @@ services:
       - ollama
 
   artex-db:
-    image: postgres:16-bookworm
+    image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
     environment:
       POSTGRES_USER: artex
       POSTGRES_PASSWORD: artex
@@ -121,7 +121,7 @@ services:
       - ollama
 
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:latest@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d
     # No host port published: the attacker and the decoy talk to the
     # model on the internal network only.
     volumes:
@@ -130,7 +130,7 @@ services:
       - mirage-net
 
   pull-model:
-    image: ollama/ollama:latest
+    image: ollama/ollama:latest@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d
     # Setup profile: this service alone runs on the default network so
     # it can reach registry.ollama.ai. The test network stays internal.
     # The CLI needs a serving daemon, so the pull boots one inside this

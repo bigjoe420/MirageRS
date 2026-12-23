@@ -82,6 +82,9 @@ bash tools/tier1-smoke.sh ./target/debug/mirage-server
 # on the throttled call, unlock notifications over SSE.
 bash tools/tier1-http-smoke.sh ./target/debug/mirage-server
 
+# Supply-chain policy: full Action SHAs, image digests and Python hashes.
+python3 tools/test_supply_chain.py
+
 # No-setup demo: the same descent, rendered from the event log.
 ./target/debug/mirage-cli --simulate
 

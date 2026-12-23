@@ -21,7 +21,7 @@
 # (http://ollama:11434) are its only reachable peers.
 
 # ---- source fetch: pinned tag + SHA verification -------------------------
-FROM debian:bookworm-slim AS src
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS src
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
@@ -35,7 +35,7 @@ RUN git clone --depth 1 --branch "${ARTEX_TAG}" "${ARTEX_REPO}" /src \
     || { echo "ARTEX SHA mismatch: expected ${ARTEX_SHA}" >&2; exit 1; }
 
 # ---- web UI: Next.js static export --------------------------------------
-FROM node:22-bookworm-slim AS web
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS web
 COPY --from=src /src /src
 WORKDIR /src/web
 # The package's `prepare` script installs git hooks via husky, which has no
@@ -44,14 +44,14 @@ ENV HUSKY=0
 RUN npm ci && npm run build:static
 
 # ---- server: embed the UI and compile the Go control plane --------------
-FROM golang:1.26-bookworm AS gobuild
+FROM golang:1.26-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0 AS gobuild
 COPY --from=src /src /src
 COPY --from=web /src/web/out /src/server/webui/dist
 WORKDIR /src
 RUN CGO_ENABLED=0 go build -tags embedui -o /out/artex ./cmd/artex
 
 # ---- runtime --------------------------------------------------------------
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl tzdata \
     && rm -rf /var/lib/apt/lists/*

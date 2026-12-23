@@ -4,12 +4,11 @@
 # stage mirrors the root Dockerfile so Docker's layer cache shares the
 # workspace build between the decoy and attacker images.
 #
-# Security pass (KIMI.md IV), 2026-12-20: the `mcp` package is the
-# MIT-licensed reference SDK, pure Python, no compiled components; the
-# version range is pinned so builds reproduce. Runtime egress stays at
-# zero: the only network target is the ollama service on the internal
-# compose network.
-FROM rust:1-bookworm AS build
+# Security pass (KIMI.md IV), 2026-12-23: base images are digest-pinned
+# and the MIT-licensed MCP SDK plus its transitive dependencies install
+# only from a hash-locked requirements file. Runtime egress stays at zero:
+# the only network target is the ollama service on the internal network.
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -17,8 +16,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     CARGO_TARGET_DIR=/build-target cargo build --workspace --release && \
     cp /build-target/release/mirage-server /usr/local/bin/mirage-server
 
-FROM python:3.12-slim
-RUN pip install --no-cache-dir "mcp>=1.9,<2" && \
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
+COPY tier3/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt && \
+    rm /tmp/requirements.txt && \
     useradd --create-home attacker && \
     mkdir -p /data && chown attacker:attacker /data
 COPY --from=build /usr/local/bin/mirage-server /usr/local/bin/mirage-server
