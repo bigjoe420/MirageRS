@@ -60,6 +60,37 @@ impl std::fmt::Display for LlmError {
 
 impl std::error::Error for LlmError {}
 
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+async fn read_json_bounded(mut response: reqwest::Response) -> Result<Value, LlmError> {
+    if response
+        .content_length()
+        .map(|length| length > MAX_RESPONSE_BYTES as u64)
+        .unwrap_or(false)
+    {
+        return Err(LlmError::BadResponse(
+            "response body exceeds 1 MiB limit".to_string(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| LlmError::BadResponse(e.to_string()))?
+    {
+        let new_length = bytes.len().checked_add(chunk.len()).ok_or_else(|| {
+            LlmError::BadResponse("response body exceeds 1 MiB limit".to_string())
+        })?;
+        if new_length > MAX_RESPONSE_BYTES {
+            return Err(LlmError::BadResponse(
+                "response body exceeds 1 MiB limit".to_string(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|e| LlmError::BadResponse(e.to_string()))
+}
+
 /// Async client for a local Ollama instance. Owns no connection pool
 /// beyond reqwest's; one client per session is fine at this scale.
 pub struct OllamaClient {
@@ -133,10 +164,7 @@ impl OllamaClient {
                 response.status()
             )));
         }
-        let payload: Value = response
-            .json()
-            .await
-            .map_err(|e| LlmError::BadResponse(e.to_string()))?;
+        let payload: Value = read_json_bounded(response).await?;
         let text = payload
             .get("response")
             .and_then(Value::as_str)
@@ -168,10 +196,7 @@ impl OllamaClient {
         if !response.status().is_success() {
             return Ok(false);
         }
-        let payload: Value = response
-            .json()
-            .await
-            .map_err(|e| LlmError::BadResponse(e.to_string()))?;
+        let payload: Value = read_json_bounded(response).await?;
         let present = payload
             .get("models")
             .and_then(Value::as_array)
@@ -218,10 +243,7 @@ impl OllamaClient {
                 response.status()
             )));
         }
-        let payload: Value = response
-            .json()
-            .await
-            .map_err(|e| LlmError::BadResponse(e.to_string()))?;
+        let payload: Value = read_json_bounded(response).await?;
         let text = payload
             .get("response")
             .and_then(Value::as_str)
@@ -313,6 +335,52 @@ mod tests {
         let text = e.to_string();
         assert!(text.contains("hostname"));
         assert!(!text.is_empty());
+    }
+
+    async fn assert_oversized_response_rejected(declared_length: Option<usize>, body: Vec<u8>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake Ollama");
+        let addr = listener.local_addr().expect("fake Ollama address");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept fake Ollama request");
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let length = declared_length
+                .map(|length| format!("Content-Length: {length}\r\n"))
+                .unwrap_or_default();
+            let head = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        let client = OllamaClient::new(
+            &format!("http://{addr}"),
+            "qwen2.5:3b",
+            std::time::Duration::from_secs(5),
+        );
+        let error = client
+            .is_serving()
+            .await
+            .expect_err("oversized response must be rejected");
+        match error {
+            LlmError::BadResponse(message) => {
+                assert!(
+                    message.contains("exceeds 1 MiB"),
+                    "unexpected error: {message}"
+                )
+            }
+            other => panic!("unexpected error kind: {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_rejects_oversized_declared_response_before_reading_body() {
+        assert_oversized_response_rejected(Some(1024 * 1024 + 1), Vec::new()).await;
+    }
+
+    #[tokio::test]
+    async fn llm_rejects_oversized_streamed_response() {
+        assert_oversized_response_rejected(None, vec![b' '; 1024 * 1024 + 1]).await;
     }
 
     /// Live check against a running Ollama. Ignored by default because

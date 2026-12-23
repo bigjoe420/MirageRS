@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 
 ARTEX_URL = os.environ.get("ARTEX_URL", "http://artex:8787").rstrip("/")
-PASSWORD = os.environ.get("ARTEX_ADMIN_PASSWORD", "mirage-lab")
+PASSWORD = os.environ.get("ARTEX_ADMIN_PASSWORD")
 DECOY_DB = os.environ.get("DECOY_DB", "/decoy-log/mirage.db")
 OUT_DIR = os.environ.get("OUT_DIR", "/out")
 TASK_TIMEOUT = int(os.environ.get("TASK_TIMEOUT_SECONDS", "2700"))
@@ -374,6 +374,8 @@ def write_scoreboard(stats, task_state, tokens_burned=None, usage_raw=None):
 
 
 def main():
+    if not PASSWORD:
+        die(2, "ARTEX_ADMIN_PASSWORD is required; generate scratch/lab/lab.env first")
     wait_for_artex()
     token = authenticate()
     configure_llm(token)

@@ -95,8 +95,67 @@ pub async fn serve(
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| format!("cannot bind HTTP transport to {addr}: {e}"))?;
-    eprintln!("mirage-server: streamable HTTP listening on http://{addr}/ (MCP spec {SUPPORTED_PROTOCOL})");
+    eprintln!("mirage-server: streamable HTTP listening on http://{addr}/mcp (MCP spec {SUPPORTED_PROTOCOL})");
     run(listener, persona, store_factory, seed_label, llm).await
+}
+
+struct HttpPolicy {
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+}
+
+impl HttpPolicy {
+    fn from_env(listener: SocketAddr) -> Result<Self, String> {
+        let allowed_hosts = match std::env::var("MIRAGE_HTTP_ALLOWED_HOSTS") {
+            Ok(value) => split_allowlist(&value),
+            Err(std::env::VarError::NotPresent) => vec![listener.to_string()],
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("MIRAGE_HTTP_ALLOWED_HOSTS must be valid UTF-8".to_string());
+            }
+        };
+        if allowed_hosts.is_empty() {
+            return Err("MIRAGE_HTTP_ALLOWED_HOSTS must name at least one Host value".to_string());
+        }
+        let allowed_origins = match std::env::var("MIRAGE_HTTP_ALLOWED_ORIGINS") {
+            Ok(value) => split_allowlist(&value),
+            Err(std::env::VarError::NotPresent) => Vec::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("MIRAGE_HTTP_ALLOWED_ORIGINS must be valid UTF-8".to_string());
+            }
+        };
+        Ok(HttpPolicy {
+            allowed_hosts,
+            allowed_origins,
+        })
+    }
+
+    fn rejection(&self, request: &HttpRequest) -> Option<(u16, &'static str)> {
+        if request.target != "/mcp" {
+            return Some((404, "not found; the MCP endpoint is /mcp"));
+        }
+        let host_allowed = request
+            .header("host")
+            .map(|host| self.allowed_hosts.iter().any(|allowed| allowed == host))
+            .unwrap_or(false);
+        if !host_allowed {
+            return Some((403, "request Host is not allowed"));
+        }
+        if let Some(origin) = request.header("origin") {
+            if !self.allowed_origins.iter().any(|allowed| allowed == origin) {
+                return Some((403, "request Origin is not allowed"));
+            }
+        }
+        None
+    }
+}
+
+fn split_allowlist(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Serve on an already-bound listener. Separated from `serve` so tests
@@ -108,11 +167,17 @@ pub async fn run(
     seed_label: String,
     llm: Option<(String, String)>,
 ) -> Result<(), String> {
+    let policy = HttpPolicy::from_env(
+        listener
+            .local_addr()
+            .map_err(|e| format!("cannot determine HTTP listener address: {e}"))?,
+    )?;
     let server = Arc::new(HttpServer {
         persona,
         seed_label,
         llm,
         store_factory,
+        policy,
         sessions: StdMutex::new(HashMap::new()),
     });
 
@@ -225,12 +290,20 @@ struct HttpServer {
     seed_label: String,
     llm: Option<(String, String)>,
     store_factory: StoreFactory,
+    policy: HttpPolicy,
     sessions: StdMutex<HashMap<String, Arc<SessionEntry>>>,
 }
 
 enum CreateSessionError {
     Capacity,
     Internal(String),
+}
+
+fn random_id() -> Result<String, String> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|e| format!("cannot obtain secure operating-system randomness: {e}"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(random)))
 }
 
 impl HttpServer {
@@ -244,13 +317,11 @@ impl HttpServer {
     /// Transport credentials are fresh OS randomness. Deterministic replay
     /// applies to world content, never to bearer-like wire-session ids.
     fn new_session_id(&self) -> Result<String, CreateSessionError> {
-        let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|e| {
+        random_id().map_err(|e| {
             CreateSessionError::Internal(format!(
                 "cannot create a secure HTTP session identifier: {e}"
             ))
-        })?;
-        Ok(format!("{:032x}", u128::from_be_bytes(random)))
+        })
     }
 
     fn create_session(&self) -> Result<(String, Arc<SessionEntry>), CreateSessionError> {
@@ -313,6 +384,7 @@ impl HttpServer {
 
 struct HttpRequest {
     method: String,
+    target: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -377,6 +449,16 @@ async fn handle_connection(stream: TcpStream, server: Arc<HttpServer>) -> Result
                     return Ok(());
                 }
             };
+        if let Some((status, message)) = server.policy.rejection(&request) {
+            write_simple(
+                &mut write_half,
+                status,
+                &[("Connection".to_string(), "close".to_string())],
+                &json_body(message),
+            )
+            .await?;
+            return Ok(());
+        }
         let close_after = match request.method.as_str() {
             "POST" => {
                 match tokio::time::timeout(
@@ -458,9 +540,10 @@ async fn read_request(
         .next()
         .ok_or_else(|| "HTTP request line has no method".to_string())?
         .to_uppercase();
-    // The target is accepted as-is: this server exposes exactly one MCP
-    // endpoint, whatever path the client used to reach it.
-    let _target = parts.next();
+    let target = parts
+        .next()
+        .ok_or_else(|| "HTTP request line has no target".to_string())?
+        .to_string();
 
     let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
@@ -473,6 +556,7 @@ async fn read_request(
     }
     let request = HttpRequest {
         method,
+        target,
         headers,
         body: Vec::new(),
     };
@@ -502,6 +586,7 @@ async fn read_request(
     };
     Ok(Some(HttpRequest {
         method: request.method,
+        target: request.target,
         headers: request.headers,
         body,
     }))
@@ -661,7 +746,13 @@ async fn handle_post(
                     .map(|()| false);
                 }
                 Err(CreateSessionError::Internal(message)) => {
-                    return write_simple(writer, 500, &[], &json_body(&message))
+                    let reference = random_id().unwrap_or_else(|random_error| {
+                        eprintln!("mirage-server: {random_error}");
+                        "unavailable".to_string()
+                    });
+                    eprintln!("mirage-server: session creation failed [{reference}]: {message}");
+                    let public_message = format!("internal server error; reference {reference}");
+                    return write_simple(writer, 500, &[], &json_body(&public_message))
                         .await
                         .map(|()| false);
                 }
@@ -920,6 +1011,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         406 => "Not Acceptable",
@@ -1137,6 +1229,14 @@ mod tests {
     /// Send one request on a fresh connection, half-close the write side
     /// so the server sees EOF after answering, and collect everything.
     async fn roundtrip(addr: SocketAddr, request: &str) -> TestResponse {
+        let mut request = request.to_string();
+        let has_host = request
+            .split("\r\n")
+            .any(|line| line.to_ascii_lowercase().starts_with("host:"));
+        if !has_host {
+            let request_line_end = request.find("\r\n").expect("request line ending") + 2;
+            request.insert_str(request_line_end, &format!("Host: {addr}\r\n"));
+        }
         let mut stream = TcpStream::connect(addr).await.expect("connect");
         stream
             .write_all(request.as_bytes())
@@ -1446,7 +1546,7 @@ mod tests {
         write_half
             .write_all(
                 format!(
-                    "GET /mcp HTTP/1.1\r\nAccept: text/event-stream\r\nMcp-Session-Id: {sid}\r\n\r\n"
+                    "GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nMcp-Session-Id: {sid}\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -1630,6 +1730,69 @@ mod tests {
         );
         let _ = std::fs::remove_file(first_db);
         let _ = std::fs::remove_file(second_db);
+    }
+
+    #[tokio::test]
+    async fn http_enforces_path_host_and_origin_boundaries() {
+        let db = temp_db("request-boundary");
+        let addr = start_server("boundary-seed", &db).await;
+        let body = init_frame("boundary-http", false);
+        let request = |target: &str, host: &str, origin: Option<&str>| {
+            let origin = origin
+                .map(|origin| format!("Origin: {origin}\r\n"))
+                .unwrap_or_default();
+            format!(
+                "POST {target} HTTP/1.1\r\nHost: {host}\r\n{origin}Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+
+        let wrong_path = roundtrip(addr, &request("/", &addr.to_string(), None)).await;
+        assert_eq!(wrong_path.status, 404);
+        let wrong_host = roundtrip(addr, &request("/mcp", "attacker.invalid", None)).await;
+        assert_eq!(wrong_host.status, 403);
+        let wrong_origin = roundtrip(
+            addr,
+            &request("/mcp", &addr.to_string(), Some("https://attacker.invalid")),
+        )
+        .await;
+        assert_eq!(wrong_origin.status, 403);
+
+        let valid = post(addr, None, &body).await;
+        assert_eq!(valid.status, 200);
+        assert!(valid.header("mcp-session-id").is_some());
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[tokio::test]
+    async fn http_hides_session_creation_internals_behind_correlation_id() {
+        let private_detail = "cannot open /private/deployment/mirage.db: permission denied";
+        let factory: StoreFactory = Arc::new(move || Err(private_detail.to_string()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(run(
+            listener,
+            staging_persona(),
+            factory,
+            "error-boundary".to_string(),
+            None,
+        ));
+
+        let response = post(addr, None, &init_frame("error-http", false)).await;
+        assert_eq!(response.status, 500);
+        let body = response.body_text();
+        assert!(
+            !body.contains(private_detail),
+            "private detail leaked: {body}"
+        );
+        assert!(!body.contains("/private/"), "private path leaked: {body}");
+        let payload = response.json();
+        let reference = payload["error"]
+            .as_str()
+            .and_then(|message| message.strip_prefix("internal server error; reference "))
+            .expect("generic error with correlation reference");
+        assert_eq!(reference.len(), 32);
+        assert!(reference.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 
     async fn seeded_run(name: &str) -> Vec<(u16, Vec<u8>)> {

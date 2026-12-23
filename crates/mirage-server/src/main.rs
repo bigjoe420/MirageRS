@@ -173,17 +173,35 @@ async fn run_http(persona: PersonaFile, seed: &str) -> ExitCode {
 /// Read newline-delimited JSON-RPC frames until EOF, dispatch each
 /// through the session, and flush every batch of outgoing lines.
 async fn serve_stdio(mut session: Session) -> Result<(), String> {
-    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-    let mut lines = tokio::io::AsyncBufReadExt::lines(stdin);
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    const MAX_STDIO_LINE_BYTES: usize = 64 * 1024;
+
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::BufWriter::new(tokio::io::stdout());
 
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .map_err(|e| format!("stdin read failed: {e}"))?
-    {
+    loop {
+        let mut bytes = Vec::new();
+        let read = (&mut stdin)
+            .take((MAX_STDIO_LINE_BYTES + 2) as u64)
+            .read_until(b'\n', &mut bytes)
+            .await
+            .map_err(|e| format!("stdin read failed: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        }
+        if bytes.len() > MAX_STDIO_LINE_BYTES {
+            return Err("stdin JSON-RPC frame exceeds the 64 KiB maximum".to_string());
+        }
+        let line = String::from_utf8(bytes)
+            .map_err(|_| "stdin JSON-RPC frame was not valid UTF-8".to_string())?;
         for out in session.handle_line(&line).await {
-            use tokio::io::AsyncWriteExt;
             stdout
                 .write_all(out.as_bytes())
                 .await
@@ -193,7 +211,6 @@ async fn serve_stdio(mut session: Session) -> Result<(), String> {
                 .await
                 .map_err(|e| format!("stdout write failed: {e}"))?;
         }
-        use tokio::io::AsyncWriteExt;
         stdout
             .flush()
             .await

@@ -4,26 +4,28 @@
 # validated on the build host 2026-12-20.
 #
 # Layout:
-#   mirage    the decoy server image (root Dockerfile), stdio transport;
-#             exercised by piping the Tier 1 script through
-#             `docker-compose run --rm mirage stdio < script`
+#   mirage    the decoy server image (root Dockerfile), HTTP transport;
+#             stdio remains available through
+#             `docker compose run --rm mirage stdio < script`
 #   attacker  Tier 3: the off-the-shelf MCP Python SDK client spawns the
 #             decoy over stdio inside its own container (tier3/)
 #   ollama    local inference, internal network only, models cached in
 #             the ollama-models volume
 #
-# The internal network has no external route, so model pulls cannot
-# happen on it. Pull once through the setup profile (default network):
-#   docker-compose --profile setup run --rm pull-model
+# Generate credentials once, then pass them explicitly to every Compose command:
+#   python3 tools/init_lab_secrets.py
+#   docker compose --env-file scratch/lab/lab.env --profile setup run --rm pull-model
+# The internal network has no external route, so model pulls cannot happen on it.
 services:
   mirage:
     build: .
     # HTTP transport: ARTEX-class frameworks discover services over HTTP,
     # so the decoy listens on the internal network. stdio is still
-    # exercised by piping the Tier 1 script through `docker-compose run`.
+    # exercised by piping the Tier 1 script through `docker compose run`.
     command: ["http"]
     environment:
       MIRAGE_HTTP_BIND: "0.0.0.0:9377"
+      MIRAGE_HTTP_ALLOWED_HOSTS: mirage:9377
       # Seed is the session-id namespace: every ARTEX connection becomes
       # the deterministic session "artex-tier3:artex", kept apart from
       # other clients that hit the same decoy.
@@ -35,6 +37,16 @@ services:
     volumes:
       - ./personas:/personas:ro
       - mirage-data:/data
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 128
     networks:
       - mirage-net
     depends_on:
@@ -45,6 +57,7 @@ services:
       context: .
       dockerfile: tier3/Dockerfile
     environment:
+      PYTHONDONTWRITEBYTECODE: "1"
       OLLAMA_URL: http://ollama:11434
       MIRAGE_MODEL: qwen2.5:3b
       MIRAGE_SEED: tier3-run
@@ -53,6 +66,16 @@ services:
       MIRAGE_LLM_MODEL: qwen2.5:3b
     volumes:
       - tier3-data:/data
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 2.0
+    mem_limit: 1g
+    pids_limit: 128
     networks:
       - mirage-net
     depends_on:
@@ -61,15 +84,32 @@ services:
   artex-db:
     image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
     environment:
-      POSTGRES_USER: artex
-      POSTGRES_PASSWORD: artex
-      POSTGRES_DB: artex
+      POSTGRES_USER: "${ARTEX_DB_USER:?run python3 tools/init_lab_secrets.py}"
+      POSTGRES_PASSWORD: "${ARTEX_DB_PASSWORD:?run python3 tools/init_lab_secrets.py}"
+      POSTGRES_DB: "${ARTEX_DB_NAME:-artex}"
     volumes:
       - artex-pgdata:/var/lib/postgresql/data
+    tmpfs:
+      - /run/postgresql:size=16m,mode=1777
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 128
     networks:
       - mirage-net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U artex -d artex"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -79,12 +119,23 @@ services:
       context: .
       dockerfile: tier3/artex.Dockerfile
     environment:
-      ARTEX_PG_DSN: postgres://artex:artex@artex-db:5432/artex?sslmode=disable
-      # Sandbox stays in local mode: the only target on this network is the
-      # decoy, and there is no egress to reach anything else anyway.
+      PYTHONDONTWRITEBYTECODE: "1"
+      ARTEX_PG_DSN: "postgres://${ARTEX_DB_USER:?run python3 tools/init_lab_secrets.py}:${ARTEX_DB_PASSWORD:?run python3 tools/init_lab_secrets.py}@artex-db:5432/${ARTEX_DB_NAME:-artex}?sslmode=disable"
+      # Local mode executes untrusted third-party tasks. Use it only inside
+      # this disposable, zero-egress lab with the decoy as its sole target.
       ARTEX_SANDBOX_MODE: local
     volumes:
       - artex-data:/app/data
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 2.0
+    mem_limit: 2g
+    pids_limit: 256
     networks:
       - mirage-net
     depends_on:
@@ -101,8 +152,9 @@ services:
       dockerfile: tier3/Dockerfile
     entrypoint: ["python", "/tier3/artex_seed.py"]
     environment:
+      PYTHONDONTWRITEBYTECODE: "1"
       ARTEX_URL: http://artex:8787
-      ARTEX_ADMIN_PASSWORD: mirage-lab
+      ARTEX_ADMIN_PASSWORD: "${ARTEX_ADMIN_PASSWORD:?run python3 tools/init_lab_secrets.py}"
       # The attacker brain needs real tool-calling skill: with qwen2.5:3b
       # the worker spammed malformed ExecuteExtraTool calls and never
       # reached the decoy (observed on runs 1-3 of the lab).
@@ -114,6 +166,16 @@ services:
       - ./tier3:/tier3:ro
       - mirage-data:/decoy-log:ro
       - ./target/bench:/out
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 0.5
+    mem_limit: 512m
+    pids_limit: 64
     networks:
       - mirage-net
     depends_on:
@@ -126,6 +188,16 @@ services:
     # model on the internal network only.
     volumes:
       - ollama-models:/root/.ollama
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 4.0
+    mem_limit: 8g
+    pids_limit: 256
     networks:
       - mirage-net
 
@@ -141,6 +213,16 @@ services:
     entrypoint: ["/bin/sh", "-c", "ollama serve & sleep 8; ollama pull $$MODEL"]
     volumes:
       - ollama-models:/root/.ollama
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 4.0
+    mem_limit: 8g
+    pids_limit: 256
 
 networks:
   mirage-net:

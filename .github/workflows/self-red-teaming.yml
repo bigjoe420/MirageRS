@@ -39,6 +39,8 @@ jobs:
           components: clippy
       - name: Enforce immutable CI and lab dependencies
         run: python3 tools/test_supply_chain.py
+      - name: Enforce disposable-lab hardening
+        run: python3 tools/test_lab_hardening.py
       - name: Run the workspace test suite
         run: cargo test --workspace
       - name: Enforce the zero-warning clippy bar

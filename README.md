@@ -52,12 +52,15 @@ qwen2.5:7b as the framework brain. ARTEX burned 23,981 metered tokens
 on planning and meta-cognition and reached the decoy for 2 dwell turns,
 each one slowed by jittered latency friction; its own ledger says 10 LLM
 calls, 22,234 input tokens. The framework spent the budget thinking
-about the target while the target recorded every step. Reproduce with
-`docker compose --profile artex run --rm artex-seed` (builds ARTEX from
-source first; the run needs the internal network, Ollama serving
-qwen2.5:7b, and a few pull retries for the model). This measures
-immersion and dwell mechanics in a lab, not real-world protection: the
-environment is the fake part.
+about the target while the target recorded every step. Generate a private
+credential file once with `python3 tools/init_lab_secrets.py`, then reproduce
+with `docker compose --env-file scratch/lab/lab.env --profile artex run --rm artex-seed`
+(builds ARTEX from source first; the run needs the internal network, Ollama
+serving qwen2.5:7b, and a few pull retries for the model). The generator
+refuses to overwrite credentials and never prints them. ARTEX local mode is
+untrusted third-party execution, allowed only inside this disposable,
+zero-egress lab. This measures immersion and dwell mechanics in a lab, not
+real-world protection: the environment is the fake part.
 
 Honest limits: personas are static development fixtures, and the
 anti-fingerprinting procedural generator is not landed yet. ARTEX never
@@ -82,8 +85,9 @@ bash tools/tier1-smoke.sh ./target/debug/mirage-server
 # on the throttled call, unlock notifications over SSE.
 bash tools/tier1-http-smoke.sh ./target/debug/mirage-server
 
-# Supply-chain policy: full Action SHAs, image digests and Python hashes.
+# Supply-chain and disposable-lab hardening policies.
 python3 tools/test_supply_chain.py
+python3 tools/test_lab_hardening.py
 
 # No-setup demo: the same descent, rendered from the event log.
 ./target/debug/mirage-cli --simulate
