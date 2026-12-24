@@ -12,6 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
 GENERATOR = ROOT / "tools" / "init_lab_secrets.py"
+EXPOSURE_RUNBOOK = ROOT / "EXPOSURE-RUNBOOK.md"
 
 
 class LabHardeningPolicyTests(unittest.TestCase):
@@ -94,8 +95,11 @@ class LabHardeningPolicyTests(unittest.TestCase):
         )
         self.assertIn("python3 tools/test_lab_hardening.py", workflow)
 
+    @unittest.skipUnless(
+        EXPOSURE_RUNBOOK.is_file(), "local-only exposure runbook is not present"
+    )
     def test_exposure_runbook_uses_exact_host_allowlist(self):
-        text = (ROOT / "EXPOSURE-RUNBOOK.md").read_text(encoding="utf-8")
+        text = EXPOSURE_RUNBOOK.read_text(encoding="utf-8")
         self.assertIn('MIRAGE_HTTP_BIND: "0.0.0.0:9377"', text)
         self.assertIn('MIRAGE_HTTP_ALLOWED_HOSTS: "<DECOY_HOST>"', text)
         self.assertIn("server_name <DECOY_HOST>;", text)
