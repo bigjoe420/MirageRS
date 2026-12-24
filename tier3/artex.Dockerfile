@@ -44,7 +44,7 @@ ENV HUSKY=0
 RUN npm ci && npm run build:static
 
 # ---- server: embed the UI and compile the Go control plane --------------
-FROM golang:1.26-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0 AS gobuild
+FROM golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS gobuild
 COPY --from=src /src /src
 COPY --from=web /src/web/out /src/server/webui/dist
 WORKDIR /src
