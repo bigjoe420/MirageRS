@@ -13,6 +13,7 @@
 //! accidental edits. It is not a security MAC; the threat model for the
 //! log is operator-side integrity, not an adversary with write access.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
@@ -20,6 +21,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::{canonical_bytes, Event, EventKind, SCHEMA_VERSION};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionWatermark {
+    pub rowid: u64,
+    pub session_seq: BTreeMap<String, u64>,
+}
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -178,6 +185,99 @@ impl EventStore {
             )
             .map_err(sqlite_err)?;
         Ok(event)
+    }
+
+    /// Capture the insertion and per-session sequence positions before a run.
+    pub fn collection_watermark(&self) -> Result<CollectionWatermark, StoreError> {
+        let rowid = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(rowid), 0) FROM events", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(sqlite_err)?;
+        let rowid = u64::try_from(rowid)
+            .map_err(|_| StoreError::Sqlite("event rowid is negative".to_string()))?;
+        let mut statement = self
+            .conn
+            .prepare("SELECT session_id, MAX(seq) FROM events GROUP BY session_id")
+            .map_err(sqlite_err)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(sqlite_err)?;
+        let mut session_seq = BTreeMap::new();
+        for row in rows {
+            let (session_id, seq) = row.map_err(sqlite_err)?;
+            let seq = u64::try_from(seq)
+                .map_err(|_| StoreError::Sqlite("event sequence is negative".to_string()))?;
+            session_seq.insert(session_id, seq);
+        }
+        Ok(CollectionWatermark { rowid, session_seq })
+    }
+
+    /// Read only events appended after a baseline, rejecting corruption and gaps.
+    pub fn verified_events_after(
+        &self,
+        watermark: &CollectionWatermark,
+    ) -> Result<Vec<Event>, StoreError> {
+        let rowid = i64::try_from(watermark.rowid)
+            .map_err(|_| StoreError::Sqlite("event rowid exceeds SQLite capacity".to_string()))?;
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT session_id, seq, canonical, checksum FROM events
+                 WHERE rowid > ?1 ORDER BY rowid",
+            )
+            .map_err(sqlite_err)?;
+        let rows = statement
+            .query_map(params![rowid], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sqlite_err)?;
+        let mut expected = watermark.session_seq.clone();
+        let mut events = Vec::new();
+        for row in rows {
+            let (stored_session, stored_seq, canonical, stored_sum) = row.map_err(sqlite_err)?;
+            let seq = u64::try_from(stored_seq)
+                .map_err(|_| StoreError::Sqlite("event sequence is negative".to_string()))?;
+            let next = expected.get(&stored_session).copied().unwrap_or(0) + 1;
+            if seq != next {
+                return Err(StoreError::Sqlite(format!(
+                    "event sequence gap in session '{stored_session}': expected {next}, found {seq}"
+                )));
+            }
+            let computed = checksum(&canonical);
+            if computed != stored_sum {
+                return Err(StoreError::ChecksumMismatch {
+                    session_id: stored_session,
+                    seq,
+                    stored: stored_sum,
+                    computed,
+                });
+            }
+            let event: Event =
+                serde_json::from_slice(&canonical).map_err(|error| StoreError::Decode {
+                    session_id: stored_session.clone(),
+                    seq,
+                    reason: error.to_string(),
+                })?;
+            if event.session_id != stored_session || event.seq != seq {
+                return Err(StoreError::Decode {
+                    session_id: stored_session,
+                    seq,
+                    reason: "canonical envelope does not match its database columns".to_string(),
+                });
+            }
+            expected.insert(event.session_id.clone(), seq);
+            events.push(event);
+        }
+        Ok(events)
     }
 
     /// Read a session's history in sequence order, verifying every
@@ -383,6 +483,73 @@ mod tests {
             matches!(err, StoreError::ChecksumMismatch { .. }),
             "expected ChecksumMismatch, got {err}"
         );
+    }
+
+    #[test]
+    fn appended_reads_verify_checksums_and_contiguous_sequences() {
+        let mut store = EventStore::open_in_memory().expect("open");
+        store
+            .append("old", EventKind::SessionStart, serde_json::json!({}))
+            .expect("baseline");
+        let watermark = store.collection_watermark().expect("watermark");
+        assert_eq!(watermark.rowid, 1);
+        assert_eq!(watermark.session_seq.get("old"), Some(&1));
+        store
+            .append(
+                "old",
+                EventKind::ToolCalled,
+                serde_json::json!({"tool": "one"}),
+            )
+            .expect("resumed event");
+        store
+            .append("new", EventKind::SessionStart, serde_json::json!({}))
+            .expect("fresh event");
+        let events = store
+            .verified_events_after(&watermark)
+            .expect("verified append");
+        assert_eq!(events.len(), 2);
+        assert_eq!((events[0].session_id.as_str(), events[0].seq), ("old", 2));
+        assert_eq!((events[1].session_id.as_str(), events[1].seq), ("new", 1));
+    }
+
+    #[test]
+    fn appended_read_rejects_a_sequence_gap() {
+        let mut store = EventStore::open_in_memory().expect("open");
+        let watermark = store.collection_watermark().expect("watermark");
+        store
+            .append("s", EventKind::SessionStart, serde_json::json!({}))
+            .expect("first");
+        store
+            .append("s", EventKind::ToolListed, serde_json::json!({"tools": []}))
+            .expect("second");
+        store
+            .conn
+            .execute("DELETE FROM events WHERE session_id = 's' AND seq = 1", [])
+            .expect("make gap");
+        store
+            .append("s", EventKind::ToolCalled, serde_json::json!({"tool": "x"}))
+            .expect("third physical row");
+        let error = store
+            .verified_events_after(&watermark)
+            .expect_err("gap must fail");
+        assert!(error.to_string().contains("sequence gap"), "{error}");
+    }
+
+    #[test]
+    fn appended_read_rejects_tampering() {
+        let mut store = EventStore::open_in_memory().expect("open");
+        let watermark = store.collection_watermark().expect("watermark");
+        store
+            .append("s", EventKind::SessionStart, serde_json::json!({}))
+            .expect("append");
+        store
+            .conn
+            .execute("UPDATE events SET canonical = zeroblob(16)", [])
+            .expect("tamper");
+        assert!(matches!(
+            store.verified_events_after(&watermark),
+            Err(StoreError::ChecksumMismatch { .. })
+        ));
     }
 
     #[test]

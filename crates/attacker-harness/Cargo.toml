@@ -10,6 +10,7 @@ name = "attacker-harness"
 path = "src/main.rs"
 
 [dependencies]
+mirage-core = { path = "../mirage-core" }
 mirage-llm = { path = "../mirage-llm" }
 serde.workspace = true
 serde_json.workspace = true
