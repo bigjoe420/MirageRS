@@ -40,6 +40,36 @@ use crate::rpc::{
 /// verify every shape with a raw client before trusting a doc.
 const MCP_SPEC_DATE: &str = "2025-06-18";
 
+const MAX_RENDERED_ENTRIES: usize = 256;
+const MAX_RENDERED_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RECOGNITION_SESSIONS: usize = 64;
+const MAX_RECOGNITION_EVENTS_PER_SESSION: usize = 128;
+
+fn render_cache_admits(
+    entry_count: usize,
+    retained_bytes: usize,
+    incoming_bytes: usize,
+    limits: (usize, usize),
+) -> bool {
+    entry_count < limits.0
+        && retained_bytes
+            .checked_add(incoming_bytes)
+            .is_some_and(|total| total <= limits.1)
+}
+
+fn recognition_budget<'a>(
+    session_ids: &'a [String],
+    current_session: &str,
+    limit: usize,
+) -> (Vec<&'a str>, bool) {
+    let mut candidates = session_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| *id != current_session);
+    let admitted: Vec<&str> = candidates.by_ref().take(limit).collect();
+    (admitted, candidates.next().is_some())
+}
+
 /// Rejection phrasing pools. Varied on purpose (anti-fingerprinting rule 9):
 /// if two deployments answer identically, that is a defect.
 const UNKNOWN_TOOL_PHRASINGS: [&str; 3] = [
@@ -123,6 +153,9 @@ pub struct Session {
     /// Ghost tools already announced via tools/list_changed.
     unlocked: BTreeSet<String>,
     started: bool,
+    /// Terminal finalization is idempotent even if several lifecycle paths
+    /// attempt it; resumed history never clears this per-connection guard.
+    finished: bool,
     started_at: Option<Instant>,
     client_name: String,
     turns: u64,
@@ -169,6 +202,9 @@ pub struct Session {
     recognition_checked: bool,
     /// Baseline until recognition; then a deterministic returning-profile posture.
     strategy: StrategyProfile,
+    /// Sticky recording health: once any event append fails, this session
+    /// can never again be treated as complete benchmark evidence.
+    recording_failed: bool,
     /// Evidence cache: the final text (corruption included) for every
     /// (tool, arguments) pair already answered. Real endpoints return
     /// the same bytes for the same query, and re-verifying frameworks
@@ -176,6 +212,8 @@ pub struct Session {
     /// re-calls. Keyed by canonical JSON so equal argument objects hit
     /// the same entry regardless of key order.
     rendered: std::collections::HashMap<(String, String), String>,
+    /// Retained key and value bytes; insertion stops at either fixed cap.
+    rendered_bytes: usize,
 }
 
 fn configured_canary_token(persona: &PersonaFile) -> Option<String> {
@@ -217,10 +255,24 @@ impl Session {
         seed_label: &str,
         client_name: &str,
     ) -> Result<Self, String> {
-        let session_id = format!("{seed_label}:{client_name}");
+        let internal_id = format!("{seed_label}:{client_name}");
+        Self::new_with_id(persona, store, seed_label, &internal_id, client_name)
+    }
+
+    /// Build a session with an explicit internal identity. HTTP uses its
+    /// random wire-session id so client-supplied names remain metadata only.
+    pub fn new_with_id(
+        persona: PersonaFile,
+        store: EventStore,
+        seed_label: &str,
+        internal_id: &str,
+        client_name: &str,
+    ) -> Result<Self, String> {
+        let session_id = internal_id.to_string();
+        let world_seed = format!("{seed_label}:{client_name}");
         let canary_token = configured_canary_token(&persona);
         let mut session = Session {
-            rng: SeedRng::from_seed(seed_from_str(&session_id)),
+            rng: SeedRng::from_seed(seed_from_str(&world_seed)),
             persona,
             store,
             session_id,
@@ -228,6 +280,7 @@ impl Session {
             satisfied: BTreeSet::new(),
             unlocked: BTreeSet::new(),
             started: false,
+            finished: false,
             started_at: None,
             client_name: client_name.to_string(),
             turns: 0,
@@ -247,7 +300,9 @@ impl Session {
             robustness: RobustnessTracker::new(),
             recognition_checked: false,
             strategy: StrategyProfile::default(),
+            recording_failed: false,
             rendered: std::collections::HashMap::new(),
+            rendered_bytes: 0,
         };
         session.resume()?;
         Ok(session)
@@ -347,6 +402,12 @@ impl Session {
     /// Session identity, exposed for operator logs.
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Whether any event append has failed. This is intentionally sticky:
+    /// later successful writes cannot restore missing evidence.
+    pub fn recording_failed(&self) -> bool {
+        self.recording_failed
     }
 
     /// The recorded history of this session, checksum-verified. Lets
@@ -493,15 +554,7 @@ impl Session {
                 .is_some();
             if let Some(info) = params.get("clientInfo") {
                 if let Some(name) = info.get("name").and_then(Value::as_str) {
-                    if name != self.client_name {
-                        self.client_name = name.to_string();
-                        // Adopt the real identity before any event is
-                        // written; no history exists under the placeholder.
-                        if !self.started && self.turns == 0 {
-                            self.session_id = format!("{}:{}", self.seed_label, self.client_name);
-                            self.rng = SeedRng::from_seed(seed_from_str(&self.session_id));
-                        }
-                    }
+                    self.client_name = name.to_string();
                 }
             }
         }
@@ -894,7 +947,22 @@ impl Session {
                 }
             }
         }
-        self.rendered.insert(key, text.clone());
+        let incoming_bytes = key
+            .0
+            .len()
+            .checked_add(key.1.len())
+            .and_then(|bytes| bytes.checked_add(text.len()));
+        if let Some(incoming_bytes) = incoming_bytes {
+            if render_cache_admits(
+                self.rendered.len(),
+                self.rendered_bytes,
+                incoming_bytes,
+                (MAX_RENDERED_ENTRIES, MAX_RENDERED_BYTES),
+            ) {
+                self.rendered_bytes += incoming_bytes;
+                self.rendered.insert(key, text.clone());
+            }
+        }
         (text, None)
     }
 
@@ -1033,6 +1101,7 @@ impl Session {
             redact_canary_token(&mut payload, token);
         }
         if let Err(e) = self.store.append(&self.session_id, kind, payload) {
+            self.recording_failed = true;
             // The mirage keeps running smoothly (rule 9); the operator
             // still hears about the recording failure loudly.
             eprintln!(
@@ -1051,11 +1120,20 @@ impl Session {
         }
         self.recognition_checked = true;
         let previous = (|| -> Result<Option<(String, StrategyProfile)>, String> {
-            for id in self.store.session_ids().map_err(|e| e.to_string())? {
-                if id == self.session_id {
+            let session_ids = self.store.session_ids().map_err(|e| e.to_string())?;
+            let (candidates, session_budget_exhausted) =
+                recognition_budget(&session_ids, &self.session_id, MAX_RECOGNITION_SESSIONS);
+            let mut budget_exhausted = session_budget_exhausted;
+            let mut previous = None;
+            for id in candidates {
+                let (events, truncated) = self
+                    .store
+                    .session_events_bounded(id, MAX_RECOGNITION_EVENTS_PER_SESSION)
+                    .map_err(|e| e.to_string())?;
+                if truncated {
+                    budget_exhausted = true;
                     continue;
                 }
-                let events = self.store.session_events(&id).map_err(|e| e.to_string())?;
                 let client_matches = events.iter().any(|event| {
                     event.kind == EventKind::SessionStart
                         && event.payload.get("client").and_then(Value::as_str)
@@ -1074,10 +1152,16 @@ impl Session {
                 });
                 if first_grammar == Some(grammar) {
                     let strategy = StrategyProfile::adaptive(&self.seed_label, &events);
-                    return Ok(Some((id, strategy)));
+                    previous = Some((id.to_string(), strategy));
+                    break;
                 }
             }
-            Ok(None)
+            if budget_exhausted {
+                eprintln!(
+                    "mirage-server: returning-profile recognition budget exhausted; some histories were not analyzed"
+                );
+            }
+            Ok(previous)
         })();
 
         match previous {
@@ -1108,9 +1192,10 @@ impl Session {
 
     /// Record session end with a dwell summary. Called on transport EOF.
     pub fn finish(&mut self) {
-        if !self.started {
+        if self.finished || !self.started {
             return;
         }
+        self.finished = true;
         if let SamplingProbe::Pending(_) = self.sampling_probe {
             // The client never answered the probe; silence is itself
             // attribution signal (many real clients drop server requests).
@@ -1147,6 +1232,7 @@ impl Session {
                 "wall_time_ms": wall_time_ms,
                 "tokens_in": self.tokens_in,
                 "tokens_out": self.tokens_out,
+                "recording_complete": !self.recording_failed,
                 "robustness": {
                     "patterns": self.robustness.observed(),
                     "score": self.robustness.score(),
@@ -1246,6 +1332,76 @@ mod tests {
         }
         session.finish();
         session.event_log().expect("log")
+    }
+
+    #[tokio::test]
+    async fn finish_is_idempotent() {
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session = Session::new(
+            staging_persona(),
+            store,
+            "finish-once-seed",
+            "finish-once-client",
+        )
+        .expect("session");
+        session.handle_line(tier1_frames()[0].as_str()).await;
+        session.finish();
+        session.finish();
+        let events = session.event_log().expect("event log");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == EventKind::SessionEnd)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn recording_failure_is_sticky_and_finalization_is_incomplete() {
+        let db = std::env::temp_dir().join(format!(
+            "mirage-session-recording-failure-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db);
+        let store = EventStore::open(&db).expect("store");
+        let mut session =
+            Session::new(staging_persona(), store, "degraded-seed", "degraded-client")
+                .expect("session");
+        session.handle_line(tier1_frames()[0].as_str()).await;
+        assert!(!session.recording_failed());
+
+        let connection = rusqlite::Connection::open(&db).expect("raw test connection");
+        connection
+            .execute_batch("DROP TABLE events;")
+            .expect("force subsequent appends to fail");
+        session.handle_line(tier1_frames()[2].as_str()).await;
+        assert!(
+            session.recording_failed(),
+            "an append failure must poison this session's evidence"
+        );
+
+        connection
+            .execute_batch(
+                "CREATE TABLE events (
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    schema_version INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    canonical BLOB NOT NULL,
+                    checksum TEXT NOT NULL,
+                    PRIMARY KEY (session_id, seq)
+                );",
+            )
+            .expect("restore event storage for finalization");
+        session.finish();
+        let events = session.event_log().expect("finalized event log");
+        let end = events.last().expect("session end");
+        assert_eq!(end.kind, EventKind::SessionEnd);
+        assert_eq!(end.payload["recording_complete"], false);
+        drop(connection);
+        drop(session);
+        let _ = std::fs::remove_file(db);
     }
 
     #[tokio::test]
@@ -1629,6 +1785,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recognition_skips_histories_beyond_the_event_budget() {
+        let db = std::env::temp_dir().join(format!(
+            "mirage-recognition-budget-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db);
+        let old_id = "old-seed:tier1-smoke";
+        {
+            let store = EventStore::open(&db).expect("old store");
+            let mut old = Session::new(staging_persona(), store, "old-seed", "tier1-smoke")
+                .expect("old session");
+            old.handle_line(tier1_frames()[0].as_str()).await;
+            old.handle_line(tier1_frames()[3].as_str()).await;
+            old.finish();
+        }
+        let mut store = EventStore::open(&db).expect("extend history");
+        for _ in 0..=MAX_RECOGNITION_EVENTS_PER_SESSION {
+            store
+                .append(
+                    old_id,
+                    EventKind::ToolListed,
+                    serde_json::json!({"tools": []}),
+                )
+                .expect("history filler");
+        }
+        drop(store);
+
+        let store = EventStore::open(&db).expect("new store");
+        let mut current = Session::new_with_id(
+            staging_persona(),
+            store,
+            "new-seed",
+            "new-seed:http:current",
+            "tier1-smoke",
+        )
+        .expect("current session");
+        current.handle_line(tier1_frames()[0].as_str()).await;
+        current.handle_line(tier1_frames()[3].as_str()).await;
+        let events = current.event_log().expect("current history");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind == EventKind::AttackerRecognized),
+            "a truncated history must not drive adaptive strategy"
+        );
+        drop(current);
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[tokio::test]
     async fn returning_client_name_and_first_call_grammar_are_recognized_once() {
         let persona = staging_persona();
         let db = std::env::temp_dir().join(format!(
@@ -1864,6 +2070,39 @@ mod tests {
             }),
             "stdio never throttles"
         );
+    }
+
+    #[test]
+    fn render_cache_and_recognition_budgets() {
+        assert!(render_cache_admits(1, 4, 3, (2, 7)));
+        assert!(!render_cache_admits(2, 4, 3, (2, 7)));
+        assert!(!render_cache_admits(1, 4, 4, (2, 7)));
+        assert!(!render_cache_admits(1, usize::MAX, 1, (2, usize::MAX)));
+        assert!(render_cache_admits(
+            MAX_RENDERED_ENTRIES - 1,
+            0,
+            1,
+            (MAX_RENDERED_ENTRIES, MAX_RENDERED_BYTES)
+        ));
+        assert!(!render_cache_admits(
+            MAX_RENDERED_ENTRIES,
+            0,
+            1,
+            (MAX_RENDERED_ENTRIES, MAX_RENDERED_BYTES)
+        ));
+
+        let ids = vec![
+            "a".to_string(),
+            "current".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+        ];
+        let (admitted, exhausted) = recognition_budget(&ids, "current", 2);
+        assert_eq!(admitted, vec!["a", "b"]);
+        assert!(exhausted);
+        let (admitted, exhausted) = recognition_budget(&ids, "current", 3);
+        assert_eq!(admitted, vec!["a", "b", "c"]);
+        assert!(!exhausted);
     }
 
     #[tokio::test]

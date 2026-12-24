@@ -141,6 +141,19 @@ path (defaults to a file in the system temp directory),
 bodies at 64 KiB, JSON-RPC batches at 32 frames, headers at 16 KiB,
 request reads at 15 seconds, POST processing at 150 seconds, response
 writes at 15 seconds, open connections at 64, and live sessions at 64.
+Each session retains at most 256 rendered responses and 2 MiB of cache
+keys and values. Once either ceiling would be exceeded, new responses are
+still returned but are not cached; earlier cached responses remain
+byte-stable and are never evicted. Returning-profile recognition examines
+at most 64 candidate sessions and 128 checksum-verified events per
+candidate. A truncated candidate is skipped rather than treated as a
+complete history, and budget exhaustion is reported to the operator.
+The event store defaults to 4,096 events per session and 64 MiB per
+database. `MIRAGE_MAX_EVENTS_PER_SESSION` and `MIRAGE_MAX_DB_BYTES`
+accept positive decimal overrides; invalid values stop startup. A storage
+ceiling invalidates the affected measurement rather than deleting old
+events or rotating a live database. Stop the server and perform controlled
+snapshot/rotation before the ceiling; exposure keeps the 64 MiB default.
 Wire-session IDs use fresh OS randomness independently of deterministic
 world replay. Internet deployment still requires a TLS reverse proxy for
 per-source limits and peer-address logs; the loopback default is not a

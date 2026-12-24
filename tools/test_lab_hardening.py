@@ -94,6 +94,14 @@ class LabHardeningPolicyTests(unittest.TestCase):
         )
         self.assertIn("python3 tools/test_lab_hardening.py", workflow)
 
+    def test_exposure_runbook_uses_exact_host_allowlist(self):
+        text = (ROOT / "EXPOSURE-RUNBOOK.md").read_text(encoding="utf-8")
+        self.assertIn('MIRAGE_HTTP_BIND: "0.0.0.0:9377"', text)
+        self.assertIn('MIRAGE_HTTP_ALLOWED_HOSTS: "<DECOY_HOST>"', text)
+        self.assertIn("server_name <DECOY_HOST>;", text)
+        self.assertIn("proxy_set_header Host $host;", text)
+        self.assertNotIn('MIRAGE_HTTP_ALLOWED_HOSTS: "*"', text)
+
 
 if __name__ == "__main__":
     unittest.main()
