@@ -16,3 +16,6 @@ mirage-llm = { path = "../mirage-llm" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true

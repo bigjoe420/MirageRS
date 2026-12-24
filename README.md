@@ -26,7 +26,18 @@ leak gate, dwell metrics per session, a live operator view
 (`mirage-cli --tail`), attribution logging (tool-call grammar, timing,
 and a capability-gated sampling probe that records the attacking model's
 name when it answers), and a Tier 2 dumb-attacker bench that writes
-Mirage Scoreboard artifacts. Tier 3 runs the reference MCP client SDK
+Mirage Scoreboard artifacts.
+
+The model client accepts literal loopback IP URLs by default. A non-loopback
+Ollama URL also requires `MIRAGE_LLM_ALLOWED_URL` to equal the complete root
+URL exactly, including scheme and port. Setting that exception is permitted
+only after separate owner approval for that destination. Invalid or
+unapproved configuration stops server startup before any model request.
+Ambient proxy variables are ignored and HTTP redirects are not followed for
+model traffic. Runtime connection and response failures still fall back to
+seeded content; forbidden configuration never silently falls back.
+
+Tier 3 runs the reference MCP client SDK
 against the decoy in isolated containers on an internal network with no
 egress, and it now also runs a real autonomous attack framework: ARTEX
 v0.3.42 (the maintained RuoJi6 fork, AGPL-3.0, built from source at a
@@ -141,6 +152,19 @@ path (defaults to a file in the system temp directory),
 bodies at 64 KiB, JSON-RPC batches at 32 frames, headers at 16 KiB,
 request reads at 15 seconds, POST processing at 150 seconds, response
 writes at 15 seconds, open connections at 64, and live sessions at 64.
+Each session retains at most 256 rendered responses and 2 MiB of cache
+keys and values. Once either ceiling would be exceeded, new responses are
+still returned but are not cached; earlier cached responses remain
+byte-stable and are never evicted. Returning-profile recognition examines
+at most 64 candidate sessions and 128 checksum-verified events per
+candidate. A truncated candidate is skipped rather than treated as a
+complete history, and budget exhaustion is reported to the operator.
+The event store defaults to 4,096 events per session and 64 MiB per
+database. `MIRAGE_MAX_EVENTS_PER_SESSION` and `MIRAGE_MAX_DB_BYTES`
+accept positive decimal overrides; invalid values stop startup. A storage
+ceiling invalidates the affected measurement rather than deleting old
+events or rotating a live database. Stop the server and perform controlled
+snapshot/rotation before the ceiling; exposure keeps the 64 MiB default.
 Wire-session IDs use fresh OS randomness independently of deterministic
 world replay. Internet deployment still requires a TLS reverse proxy for
 per-source limits and peer-address logs; the loopback default is not a

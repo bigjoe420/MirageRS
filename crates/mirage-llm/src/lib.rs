@@ -9,6 +9,8 @@
 //! plain-English `LlmError` and are expected to fall back to seeded
 //! template variants.
 
+mod endpoint;
+
 use serde_json::Value;
 
 /// A generation request: persona voice instructions plus the concrete
@@ -30,10 +32,12 @@ pub struct GenerationResult {
     pub filled: Value,
 }
 
-/// Errors from the local model, in plain English. Every variant is
-/// recoverable by the caller: fall back to seeded template content.
+/// Errors from the local model, in plain English. Runtime failures are
+/// recoverable by the caller; forbidden endpoint configuration is not.
 #[derive(Debug)]
 pub enum LlmError {
+    /// The configured endpoint is outside the approved local boundary.
+    ForbiddenEndpoint(String),
     /// The endpoint refused the connection or timed out.
     Unreachable(String),
     /// The endpoint answered, but not with parseable JSON in the window.
@@ -45,6 +49,10 @@ pub enum LlmError {
 impl std::fmt::Display for LlmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            LlmError::ForbiddenEndpoint(reason) => write!(
+                f,
+                "local model endpoint is outside the approved boundary: {reason}"
+            ),
             LlmError::Unreachable(e) => {
                 write!(f, "local model unreachable ({e}); is Ollama serving?")
             }
@@ -59,6 +67,38 @@ impl std::fmt::Display for LlmError {
 }
 
 impl std::error::Error for LlmError {}
+
+/// Validated model configuration shared by stdio and HTTP sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmConfig {
+    pub endpoint: String,
+    pub model: String,
+    pub allowed_endpoint: Option<String>,
+}
+
+impl LlmConfig {
+    pub fn new(
+        endpoint: &str,
+        model: &str,
+        allowed_endpoint: Option<&str>,
+    ) -> Result<Self, LlmError> {
+        endpoint::approved_endpoint(endpoint, allowed_endpoint)?;
+        Ok(Self {
+            endpoint: endpoint.to_string(),
+            model: model.to_string(),
+            allowed_endpoint: allowed_endpoint.map(str::to_string),
+        })
+    }
+
+    pub fn client(&self, timeout: std::time::Duration) -> Result<OllamaClient, LlmError> {
+        OllamaClient::new_with_allowed_endpoint(
+            &self.endpoint,
+            &self.model,
+            timeout,
+            self.allowed_endpoint.as_deref(),
+        )
+    }
+}
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -101,21 +141,37 @@ pub struct OllamaClient {
 }
 
 impl OllamaClient {
-    /// `endpoint` is the Ollama base URL, e.g. http://127.0.0.1:11434.
-    pub fn new(endpoint: &str, model: &str, timeout: std::time::Duration) -> Self {
-        // Client construction only fails on invalid TLS config, which
-        // cannot happen with rustls defaults; an infallible builder is
-        // the honest API here.
+    /// Build a client for a literal loopback Ollama base URL.
+    pub fn new(
+        endpoint: &str,
+        model: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Self, LlmError> {
+        Self::new_with_allowed_endpoint(endpoint, model, timeout, None)
+    }
+
+    /// Build a client for loopback or one exact explicitly approved URL.
+    pub fn new_with_allowed_endpoint(
+        endpoint: &str,
+        model: &str,
+        timeout: std::time::Duration,
+        allowed_endpoint: Option<&str>,
+    ) -> Result<Self, LlmError> {
+        let endpoint = endpoint::approved_endpoint(endpoint, allowed_endpoint)?;
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        OllamaClient {
+            .map_err(|error| {
+                LlmError::Unreachable(format!("cannot construct local model client: {error}"))
+            })?;
+        Ok(OllamaClient {
             http,
-            endpoint: endpoint.trim_end_matches('/').to_string(),
+            endpoint: endpoint.as_str().trim_end_matches('/').to_string(),
             model: model.to_string(),
             timeout,
-        }
+        })
     }
 
     pub fn model(&self) -> &str {
@@ -357,7 +413,8 @@ mod tests {
             &format!("http://{addr}"),
             "qwen2.5:3b",
             std::time::Duration::from_secs(5),
-        );
+        )
+        .expect("valid loopback test client");
         let error = client
             .is_serving()
             .await
@@ -393,7 +450,8 @@ mod tests {
             "http://127.0.0.1:11434",
             "qwen2.5:3b",
             std::time::Duration::from_secs(60),
-        );
+        )
+        .expect("valid loopback live-test client");
         let req = GenerationRequest {
             voice: "terse ops log".to_string(),
             slots: vec!["hostname".to_string(), "status".to_string()],

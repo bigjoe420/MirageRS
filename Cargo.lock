@@ -12,6 +12,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 name = "attacker-harness"
 version = "0.1.0"
 dependencies = [
+ "mirage-core",
  "mirage-llm",
  "serde",
  "serde_json",
@@ -644,6 +645,7 @@ dependencies = [
  "getrandom 0.4.4",
  "mirage-core",
  "mirage-llm",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

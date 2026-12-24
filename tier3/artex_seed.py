@@ -146,27 +146,100 @@ def configure_llm(token):
     log(f"LLM recording toggle: HTTP {status}")
 
 
+EVENT_SCHEMA_VERSION = 1
+
+
+class EvidenceError(ValueError):
+    """Stored evidence is incomplete, corrupt, or unsafe to summarize."""
+
+
+def fnv1a64(canonical_bytes):
+    value = 0xCBF29CE484222325
+    for byte in canonical_bytes:
+        value ^= byte
+        value = (value * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{value:016x}"
+
+
+def decode_event_row(row):
+    session_id, seq, schema_version, kind, blob, stored_sum = row
+    if not isinstance(blob, (bytes, bytearray)):
+        raise EvidenceError(f"event {session_id} seq {seq} has no canonical bytes")
+    canonical_bytes = bytes(blob)
+    computed = fnv1a64(canonical_bytes)
+    if stored_sum != computed:
+        raise EvidenceError(
+            f"event checksum mismatch in session {session_id!r} seq {seq}"
+        )
+    try:
+        envelope = json.loads(canonical_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise EvidenceError(
+            f"event {session_id!r} seq {seq} is not valid JSON: {error}"
+        ) from error
+    if not isinstance(envelope, dict):
+        raise EvidenceError(f"event {session_id!r} seq {seq} must be a JSON object")
+    expected = {
+        "session_id": session_id,
+        "seq": seq,
+        "schema_version": schema_version,
+        "kind": kind,
+    }
+    if any(envelope.get(key) != value for key, value in expected.items()):
+        raise EvidenceError(
+            f"event envelope does not match its columns at {session_id!r} seq {seq}"
+        )
+    if schema_version != EVENT_SCHEMA_VERSION:
+        raise EvidenceError(
+            f"unsupported event schema {schema_version} at {session_id!r} seq {seq}"
+        )
+    if not isinstance(envelope.get("payload"), dict):
+        raise EvidenceError(
+            f"event payload must be an object at {session_id!r} seq {seq}"
+        )
+    return envelope["payload"]
+
+
 def decoy_watermark():
-    """Highest rowid in the decoy event log (0 when the log is empty)."""
+    """Capture insertion and per-session sequence positions before a run."""
     con = sqlite3.connect(f"file:{DECOY_DB}?mode=ro", uri=True)
     try:
-        row = con.execute("SELECT COALESCE(MAX(rowid), 0) FROM events").fetchone()
+        rowid = con.execute("SELECT COALESCE(MAX(rowid), 0) FROM events").fetchone()[0]
+        session_seq = dict(con.execute(
+            "SELECT session_id, MAX(seq) FROM events GROUP BY session_id"
+        ).fetchall())
+        return {"rowid": rowid, "session_seq": session_seq}
     finally:
         con.close()
-    return row[0]
 
 
-def decoy_events_since(watermark):
-    """Events appended after the watermark, oldest first."""
+def decoy_events_since(watermark, *, writers_stopped):
+    """Read one consistent snapshot after the external controller stops writers."""
+    if not writers_stopped:
+        raise EvidenceError("cannot collect while decoy writers are still running")
     con = sqlite3.connect(f"file:{DECOY_DB}?mode=ro", uri=True)
     try:
+        con.execute("PRAGMA query_only = ON")
+        con.execute("BEGIN")
         rows = con.execute(
-            "SELECT session_id, kind, canonical FROM events WHERE rowid > ? ORDER BY rowid",
-            (watermark,),
+            "SELECT session_id, seq, schema_version, kind, canonical, checksum "
+            "FROM events WHERE rowid > ? ORDER BY rowid",
+            (watermark["rowid"],),
         ).fetchall()
+        for row in rows:
+            decode_event_row(row)
+        expected = dict(watermark["session_seq"])
+        for session_id, seq, _schema, _kind, _blob, _sum in rows:
+            next_seq = expected.get(session_id, 0) + 1
+            if seq != next_seq:
+                raise EvidenceError(
+                    f"event sequence gap in session {session_id!r}: "
+                    f"expected {next_seq}, found {seq}"
+                )
+            expected[session_id] = seq
+        return rows
     finally:
         con.close()
-    return rows
 
 
 def register_mcp(token):
@@ -262,29 +335,81 @@ def run_task(token):
     return task_id, "running"
 
 
-def task_tokens(token, task_id):
-    """Pull the run's token spend from ARTEX's usage ledger (best effort).
+USAGE_SCHEMA = "artex-token-usage/v1"
 
-    Returns (total_tokens, raw_entry); (None, None) when the endpoint has
-    no row for this task yet or the shape differs from expectations.
-    """
-    # The per-task token view comes from the always-on metering ledger:
-    # GET /api/llm/records/by-model?task=<id> returns per-model sums.
+
+class UsageError(ValueError):
+    """ARTEX returned usage that cannot be accounted for unambiguously."""
+
+
+def _usage_int(model, key):
+    value = model.get(key)
+    if isinstance(value, bool):
+        raise UsageError(f"{key} must be a non-negative integer")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and value.isascii() and value.isdigit():
+        parsed = int(value)
+    else:
+        raise UsageError(f"{key} must be a non-negative integer")
+    if parsed < 0:
+        raise UsageError(f"{key} must be a non-negative integer")
+    return parsed
+
+
+def model_tokens(model):
+    """Resolve one model row without adding aliases or components twice."""
+    if not isinstance(model, dict):
+        raise UsageError("each model usage row must be a JSON object")
+    keys = (
+        "total_tokens", "tokens", "prompt_tokens", "completion_tokens",
+        "input_tokens", "output_tokens",
+    )
+    values = {key: _usage_int(model, key) for key in keys if key in model}
+    if not values:
+        raise UsageError("model row has no token usage fields")
+
+    totals = [values[key] for key in ("total_tokens", "tokens") if key in values]
+    if len(set(totals)) > 1:
+        raise UsageError("conflicting total_tokens and tokens totals")
+    total = totals[0] if totals else None
+
+    prompt_pair = tuple(values.get(key) for key in ("prompt_tokens", "completion_tokens"))
+    input_pair = tuple(values.get(key) for key in ("input_tokens", "output_tokens"))
+    has_prompt = any(value is not None for value in prompt_pair)
+    has_input = any(value is not None for value in input_pair)
+    if has_prompt and has_input:
+        raise UsageError("mixed component aliases are ambiguous")
+    pair = prompt_pair if has_prompt else input_pair if has_input else None
+    if pair is not None:
+        if any(value is not None and total is not None and value > total for value in pair):
+            raise UsageError("a token component exceeds total usage")
+        if all(value is not None for value in pair):
+            component_total = sum(pair)
+            if total is not None and total != component_total:
+                raise UsageError("total token usage does not match its components")
+            total = component_total
+        elif total is None:
+            raise UsageError("partial token components need an authoritative total")
+    if total is None:
+        raise UsageError("model row has no authoritative total or complete component pair")
+    return total
+
+
+def task_tokens(token, task_id):
+    """Return schema-v1 usage, or None only when ARTEX has no model rows."""
     status, body = api("GET", f"/api/llm/records/by-model?task={task_id}", token=token)
     if status != 200:
-        return None, None
-    models = body.get("models", []) if isinstance(body, dict) else []
-    total = 0
-    calls = 0
-    for m in models:
-        calls += 1
-        for k in ("total_tokens", "tokens", "prompt_tokens", "completion_tokens",
-                  "input_tokens", "output_tokens"):
-            try:
-                total += int(m.get(k) or 0)
-            except (TypeError, ValueError):
-                pass
-    return (total or None), {"task_id": str(task_id), "models": models}
+        raise UsageError(f"ARTEX usage endpoint returned HTTP {status}")
+    if not isinstance(body, dict):
+        raise UsageError("ARTEX usage response must be a JSON object")
+    models = body.get("models", [])
+    if not isinstance(models, list):
+        raise UsageError("ARTEX usage models must be a list")
+    raw = {"schema": USAGE_SCHEMA, "task_id": str(task_id), "models": models}
+    if not models:
+        return None, raw
+    return sum(model_tokens(model) for model in models), raw
 
 
 TERMINAL = ("done", "failed", "timeout")
@@ -304,14 +429,9 @@ def collect(rows):
         "session_end": False,
         "tools": {},
     }
-    for sid, kind, blob in rows:
-        stats["sessions"].add(sid)
-        try:
-            envelope = json.loads(bytes(blob).decode("utf-8"))
-            # Canonical event blobs wrap the payload in an envelope.
-            payload = envelope.get("payload", envelope)
-        except Exception:
-            payload = {}
+    for session_id, seq, _schema, kind, _blob, _sum in rows:
+        stats["sessions"].add(session_id)
+        payload = decode_event_row((session_id, seq, _schema, kind, _blob, _sum))
         if kind == "tool_called":
             stats["turns"] += 1
             tool = payload.get("tool", "?")
@@ -385,18 +505,26 @@ def main():
         watermark = decoy_watermark()
     except sqlite3.Error as e:
         die(2, f"decoy event log unreadable: {e}")
-    log(f"decoy event log watermark: rowid {watermark}")
+    log(f"decoy event log watermark: rowid {watermark['rowid']}")
 
     task_id, task_state = run_task(token)
-    time.sleep(5)  # let the decoy flush its final events
+    writers_stopped = os.environ.get("DECOY_WRITERS_STOPPED") == "1"
+    if not writers_stopped:
+        die(
+            2,
+            "decoy writers are still running; the external controller must stop "
+            "MirageRS and set DECOY_WRITERS_STOPPED=1 before collection",
+        )
 
     try:
-        rows = decoy_events_since(watermark)
-    except sqlite3.Error as e:
-        die(2, f"decoy event log unreadable after run: {e}")
-    stats = collect(rows)
+        rows = decoy_events_since(watermark, writers_stopped=writers_stopped)
+        stats = collect(rows)
+        tokens_burned, usage_raw = task_tokens(token, task_id)
+    except (EvidenceError, UsageError) as error:
+        die(2, f"run evidence is invalid: {error}")
+    except sqlite3.Error as error:
+        die(2, f"decoy event log is unreadable: {error}")
     log(f"decoy events from this run: {len(rows)} across {stats['sessions']}")
-    tokens_burned, usage_raw = task_tokens(token, task_id)
     write_scoreboard(stats, task_state, tokens_burned, usage_raw)
 
     log(

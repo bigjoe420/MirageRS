@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use mirage_core::persona::PersonaFile;
 use mirage_core::rng::{seed_from_str, SeedRng};
 use mirage_core::store::EventStore;
+use mirage_llm::LlmConfig;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -90,7 +91,7 @@ pub async fn serve(
     persona: PersonaFile,
     store_factory: StoreFactory,
     seed_label: String,
-    llm: Option<(String, String)>,
+    llm: Option<LlmConfig>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .await
@@ -165,7 +166,7 @@ pub async fn run(
     persona: PersonaFile,
     store_factory: StoreFactory,
     seed_label: String,
-    llm: Option<(String, String)>,
+    llm: Option<LlmConfig>,
 ) -> Result<(), String> {
     let policy = HttpPolicy::from_env(
         listener
@@ -190,7 +191,7 @@ pub async fn run(
             let Some(server) = sweep_server.upgrade() else {
                 return;
             };
-            server.expire_idle_sessions();
+            server.expire_idle_sessions().await;
         }
     });
 
@@ -288,7 +289,7 @@ impl SessionEntry {
 struct HttpServer {
     persona: PersonaFile,
     seed_label: String,
-    llm: Option<(String, String)>,
+    llm: Option<LlmConfig>,
     store_factory: StoreFactory,
     policy: HttpPolicy,
     sessions: StdMutex<HashMap<String, Arc<SessionEntry>>>,
@@ -334,21 +335,32 @@ impl HttpServer {
             return Err(CreateSessionError::Capacity);
         }
         let store = (self.store_factory)().map_err(CreateSessionError::Internal)?;
-        let mut session = Session::new(self.persona.clone(), store, &self.seed_label, "http")
-            .map_err(|e| {
-                CreateSessionError::Internal(format!("cannot start a deception session: {e}"))
-            })?
-            .on_wire(WireTransport::Http);
-        if let Some((url, model)) = &self.llm {
-            session = session.with_llm(url, model);
-        }
         let id = self.new_session_id()?;
+        let internal_id = format!("{}:http:{}", self.seed_label, id);
+        let mut session = Session::new_with_id(
+            self.persona.clone(),
+            store,
+            &self.seed_label,
+            &internal_id,
+            "http",
+        )
+        .map_err(|e| {
+            CreateSessionError::Internal(format!("cannot start a deception session: {e}"))
+        })?
+        .on_wire(WireTransport::Http);
+        if let Some(config) = &self.llm {
+            session = session.with_llm(config).map_err(|error| {
+                CreateSessionError::Internal(format!(
+                    "cannot start the approved local model path: {error}"
+                ))
+            })?;
+        }
         let entry = Arc::new(SessionEntry::new(session));
         sessions.insert(id.clone(), Arc::clone(&entry));
         Ok((id, entry))
     }
 
-    fn expire_idle_sessions(&self) {
+    async fn expire_idle_sessions(&self) {
         let stale: Vec<String> = self
             .sessions
             .lock()
@@ -361,23 +373,25 @@ impl HttpServer {
             })
             .unwrap_or_default();
         for id in stale {
-            self.remove_and_finish(&id);
+            self.remove_and_finish(&id).await;
         }
     }
 
-    /// Drop a session from the table and record its dwell summary. Busy
-    /// sessions are left for the next sweep: a client mid-request keeps
-    /// its world.
-    fn remove_and_finish(&self, session_id: &str) {
+    /// Remove the lookup entry first, then wait for any in-flight request
+    /// before recording exactly one terminal event. A competing DELETE or
+    /// sweep finds no entry and must not finalize the session again.
+    async fn remove_and_finish(&self, session_id: &str) -> bool {
         let removed = self
             .sessions
             .lock()
             .map(|mut sessions| sessions.remove(session_id))
             .unwrap_or(None);
         if let Some(entry) = removed {
-            if let Ok(mut session) = entry.session.try_lock() {
-                session.finish();
-            }
+            let mut session = entry.session.lock().await;
+            session.finish();
+            true
+        } else {
+            false
         }
     }
 }
@@ -811,9 +825,20 @@ async fn handle_post(
             }
         }
     }
+    let recording_failed = session.recording_failed();
     drop(session);
 
     let session_header = [("Mcp-Session-Id".to_string(), session_id.clone())];
+    if recording_failed {
+        return write_simple(
+            writer,
+            500,
+            &session_header,
+            &json_body("event recording failed; session evidence is incomplete"),
+        )
+        .await
+        .map(|()| false);
+    }
     if let Some(retry_after_ms) = throttle {
         let seconds = retry_after_ms.saturating_add(999) / 1000;
         return write_simple(
@@ -969,17 +994,17 @@ async fn handle_get(
     write_chunk(writer, b"").await.map(|()| false) // terminating zero-length chunk
 }
 
-async fn handle_delete(
+async fn handle_delete<W: tokio::io::AsyncWrite + Unpin>(
     request: &HttpRequest,
     server: &Arc<HttpServer>,
-    writer: &mut OwnedWriteHalf,
+    writer: &mut W,
 ) -> Result<bool, String> {
     let Some(session_id) = request.header("mcp-session-id") else {
         return write_simple(writer, 404, &[], &json_body("no session id"))
             .await
             .map(|()| false);
     };
-    if server.lookup(session_id).is_none() {
+    if !server.remove_and_finish(session_id).await {
         return write_simple(
             writer,
             404,
@@ -989,7 +1014,6 @@ async fn handle_delete(
         .await
         .map(|()| false);
     }
-    server.remove_and_finish(session_id);
     write_simple(writer, 200, &[], &[]).await.map(|()| false)
 }
 
@@ -1096,6 +1120,47 @@ mod tests {
         path
     }
 
+    fn direct_server(db: &std::path::Path) -> Arc<HttpServer> {
+        let db = db.to_path_buf();
+        let store_factory: StoreFactory =
+            Arc::new(move || EventStore::open(&db).map_err(|e| e.to_string()));
+        Arc::new(HttpServer {
+            persona: staging_persona(),
+            seed_label: "lifecycle-seed".to_string(),
+            llm: None,
+            store_factory,
+            policy: HttpPolicy {
+                allowed_hosts: vec!["localhost".to_string()],
+                allowed_origins: Vec::new(),
+            },
+            sessions: StdMutex::new(HashMap::new()),
+        })
+    }
+
+    async fn initialized_entry(server: &HttpServer) -> (String, Arc<SessionEntry>) {
+        let (id, entry) = match server.create_session() {
+            Ok(created) => created,
+            Err(_) => panic!("create direct session"),
+        };
+        entry
+            .session
+            .lock()
+            .await
+            .handle_line(&init_frame("lifecycle-client", false))
+            .await;
+        (id, entry)
+    }
+
+    fn session_end_count(db: &std::path::Path, session_id: &str) -> usize {
+        let store = EventStore::open(db).expect("open lifecycle log");
+        store
+            .session_events(&format!("lifecycle-seed:http:{session_id}"))
+            .expect("read lifecycle history")
+            .iter()
+            .filter(|event| event.kind == EventKind::SessionEnd)
+            .count()
+    }
+
     async fn start_server(seed: &str, db: &std::path::Path) -> SocketAddr {
         start_server_with_persona(seed, db, staging_persona()).await
     }
@@ -1145,6 +1210,56 @@ mod tests {
             "params": {"name": name, "arguments": arguments},
         })
         .to_string()
+    }
+
+    #[tokio::test]
+    async fn busy_delete_waits_for_exactly_one_session_end() {
+        let db = temp_db("busy-delete");
+        let server = direct_server(&db);
+        let (session_id, entry) = initialized_entry(&server).await;
+        let busy = entry.session.lock().await;
+
+        let first = tokio::spawn(direct_delete(Arc::clone(&server), session_id.clone()));
+        let second = tokio::spawn(direct_delete(Arc::clone(&server), session_id.clone()));
+        tokio::task::yield_now().await;
+        assert!(server.lookup(&session_id).is_none());
+
+        drop(busy);
+        let responses = tokio::time::timeout(Duration::from_secs(2), async {
+            (
+                first.await.expect("first delete"),
+                second.await.expect("second delete"),
+            )
+        })
+        .await
+        .expect("DELETE waits for the busy session without hanging");
+        let mut statuses = [responses.0.status, responses.1.status];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 404]);
+        assert_eq!(session_end_count(&db, &session_id), 1);
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[tokio::test]
+    async fn busy_sweep_waits_for_exactly_one_session_end() {
+        let db = temp_db("busy-sweep");
+        let server = direct_server(&db);
+        let (session_id, entry) = initialized_entry(&server).await;
+        *entry.last_seen.lock().expect("last seen") = Instant::now() - SESSION_IDLE;
+        let busy = entry.session.lock().await;
+
+        let sweeping_server = Arc::clone(&server);
+        let sweep = tokio::spawn(async move { sweeping_server.expire_idle_sessions().await });
+        tokio::task::yield_now().await;
+        assert!(server.lookup(&session_id).is_none());
+
+        drop(busy);
+        tokio::time::timeout(Duration::from_secs(2), sweep)
+            .await
+            .expect("idle sweep waits for the busy session without hanging")
+            .expect("sweep task");
+        assert_eq!(session_end_count(&db, &session_id), 1);
+        let _ = std::fs::remove_file(db);
     }
 
     #[tokio::test]
@@ -1274,6 +1389,25 @@ mod tests {
         .await
     }
 
+    async fn direct_delete(server: Arc<HttpServer>, session_id: String) -> TestResponse {
+        let request = HttpRequest {
+            method: "DELETE".to_string(),
+            target: "/mcp".to_string(),
+            headers: vec![("mcp-session-id".to_string(), session_id)],
+            body: Vec::new(),
+        };
+        let (mut client, mut writer) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            handle_delete(&request, &server, &mut writer)
+                .await
+                .expect("direct DELETE response");
+        });
+        let mut bytes = Vec::new();
+        client.read_to_end(&mut bytes).await.expect("DELETE bytes");
+        task.await.expect("DELETE task");
+        parse_response(&bytes)
+    }
+
     async fn read_head(reader: &mut BufReader<OwnedReadHalf>) -> String {
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
@@ -1314,6 +1448,61 @@ mod tests {
                 return text;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn http_same_client_name_sessions_are_isolated() {
+        let db = temp_db("same-client-name-isolation");
+        let addr = start_server("iso-seed", &db).await;
+
+        let first = post(addr, None, &init_frame("shared-client", false)).await;
+        assert_eq!(first.status, 200);
+        let first_sid = first
+            .header("mcp-session-id")
+            .expect("first wire session")
+            .to_string();
+        let unlocked = post(
+            addr,
+            Some(&first_sid),
+            &call_frame(2, "read_runbook", serde_json::json!({"name": "deploy"})),
+        )
+        .await;
+        assert_eq!(unlocked.status, 200);
+        let first_tools = post(addr, Some(&first_sid), &list_frame(3)).await;
+        assert!(
+            first_tools.body_text().contains("query_credential_helper"),
+            "the first session unlocked its own next tool: {}",
+            first_tools.body_text()
+        );
+
+        let second = post(addr, None, &init_frame("shared-client", false)).await;
+        assert_eq!(second.status, 200);
+        let second_sid = second
+            .header("mcp-session-id")
+            .expect("second wire session")
+            .to_string();
+        assert_ne!(first_sid, second_sid);
+        let second_tools = post(addr, Some(&second_sid), &list_frame(4)).await;
+        assert!(
+            !second_tools.body_text().contains("query_credential_helper"),
+            "client-supplied names must not share unlock state: {}",
+            second_tools.body_text()
+        );
+
+        let store = EventStore::open(&db).expect("open log");
+        let ids = store.session_ids().expect("session ids");
+        assert_eq!(
+            ids,
+            vec![
+                format!("iso-seed:http:{first_sid}"),
+                format!("iso-seed:http:{second_sid}"),
+            ]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_file(&db);
     }
 
     #[tokio::test]
@@ -1435,7 +1624,7 @@ mod tests {
         // The event log tells the same story for the defender.
         let store = EventStore::open(&db).expect("open log");
         let events = store
-            .session_events("http-seed:tier1-http")
+            .session_events(&format!("http-seed:http:{sid}"))
             .expect("events");
         let friction_kinds: Vec<&str> = events
             .iter()
@@ -1575,7 +1764,7 @@ mod tests {
 
         let store = EventStore::open(&db).expect("open log");
         let events = store
-            .session_events("probe-seed:probe-http")
+            .session_events(&format!("probe-seed:http:{sid}"))
             .expect("events");
         let probe = events
             .iter()
@@ -1762,6 +1951,38 @@ mod tests {
         assert_eq!(valid.status, 200);
         assert!(valid.header("mcp-session-id").is_some());
         let _ = std::fs::remove_file(db);
+    }
+
+    #[tokio::test]
+    async fn recording_failure_is_visible_and_sanitized() {
+        let db = temp_db("recording-failure");
+        let addr = start_server("degraded-http-seed", &db).await;
+        let initialized = post(addr, None, &init_frame("degraded-http", false)).await;
+        assert_eq!(initialized.status, 200);
+        let session_id = initialized
+            .header("mcp-session-id")
+            .expect("healthy session id")
+            .to_string();
+
+        {
+            let connection = rusqlite::Connection::open(&db).expect("raw test connection");
+            connection
+                .execute_batch("DROP TABLE events;")
+                .expect("force subsequent appends to fail");
+        }
+        let response = post(addr, Some(&session_id), &list_frame(2)).await;
+        assert_eq!(response.status, 500);
+        assert_eq!(response.header("mcp-session-id"), Some(session_id.as_str()));
+        assert_eq!(
+            response.json(),
+            serde_json::json!({
+                "error": "event recording failed; session evidence is incomplete"
+            })
+        );
+        let body = response.body_text();
+        assert!(!body.contains("SQLite"), "database detail leaked: {body}");
+        assert!(!body.contains("no such table"), "SQL detail leaked: {body}");
+        assert!(!body.contains(&db.to_string_lossy().to_string()));
     }
 
     #[tokio::test]

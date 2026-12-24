@@ -12,6 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
 GENERATOR = ROOT / "tools" / "init_lab_secrets.py"
+EXPOSURE_RUNBOOK = ROOT / "EXPOSURE-RUNBOOK.md"
 
 
 class LabHardeningPolicyTests(unittest.TestCase):
@@ -24,6 +25,19 @@ class LabHardeningPolicyTests(unittest.TestCase):
             self.assertIn("${" + name + ":?", compose)
         seed = (ROOT / "tier3" / "artex_seed.py").read_text(encoding="utf-8")
         self.assertNotIn('"mirage-lab"', seed)
+
+    def test_model_endpoint_exceptions_are_exact_and_explicit(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        self.assertEqual(
+            compose.count("MIRAGE_LLM_URL: http://ollama:11434"),
+            2,
+        )
+        self.assertEqual(
+            compose.count("MIRAGE_LLM_ALLOWED_URL: http://ollama:11434"),
+            2,
+        )
+        self.assertNotIn("MIRAGE_LLM_ALLOWED_URL: \"*\"", compose)
+        self.assertNotIn("MIRAGE_LLM_ALLOWED_URL: '*'", compose)
 
     def test_every_lab_service_has_runtime_boundaries(self):
         compose = COMPOSE.read_text(encoding="utf-8")
@@ -93,6 +107,17 @@ class LabHardeningPolicyTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("python3 tools/test_lab_hardening.py", workflow)
+
+    @unittest.skipUnless(
+        EXPOSURE_RUNBOOK.is_file(), "local-only exposure runbook is not present"
+    )
+    def test_exposure_runbook_uses_exact_host_allowlist(self):
+        text = EXPOSURE_RUNBOOK.read_text(encoding="utf-8")
+        self.assertIn('MIRAGE_HTTP_BIND: "0.0.0.0:9377"', text)
+        self.assertIn('MIRAGE_HTTP_ALLOWED_HOSTS: "<DECOY_HOST>"', text)
+        self.assertIn("server_name <DECOY_HOST>;", text)
+        self.assertIn("proxy_set_header Host $host;", text)
+        self.assertNotIn('MIRAGE_HTTP_ALLOWED_HOSTS: "*"', text)
 
 
 if __name__ == "__main__":

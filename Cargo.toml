@@ -21,9 +21,9 @@ getrandom = "0.4"
 # amalgamation, so no supply-chain surface beyond the crate itself.
 rusqlite = { version = "0.44", features = ["bundled"] }
 # Security pass (KIMI.md IV), 2026-12-20: reqwest with default features
-# off and rustls-tls (no native-tls/openssl). Talks only to the Ollama
-# endpoint the operator configures (default 127.0.0.1:11434); no other
-# network surface. Transitive weight noted: hyper/tokio/rustls stack.
+# off and rustls-tls (no native-tls/openssl). Talks only to validated
+# literal-loopback or exact-exception Ollama endpoints, with ambient
+# proxies and redirects disabled. Transitive weight: hyper/tokio/rustls.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # Security pass (KIMI.md IV), 2026-12-20: crossterm is pure Rust with no
 # network surface at all; it talks to the local terminal only (ANSI
