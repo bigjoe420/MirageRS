@@ -41,6 +41,8 @@ jobs:
         run: python3 tools/test_supply_chain.py
       - name: Enforce disposable-lab hardening
         run: python3 tools/test_lab_hardening.py
+      - name: Test scoreboard v2 gate
+        run: python3 .github/ci/test_scoreboard_gate.py
       - name: Run the workspace test suite
         run: cargo test --workspace
       - name: Enforce the zero-warning clippy bar
