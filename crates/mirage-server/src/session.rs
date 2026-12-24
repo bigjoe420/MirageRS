@@ -28,7 +28,7 @@ use mirage_core::robustness::{ProbePattern, RobustnessTracker};
 use mirage_core::store::EventStore;
 use mirage_core::strategy::StrategyProfile;
 use mirage_core::EventKind;
-use mirage_llm::OllamaClient;
+use mirage_llm::{LlmConfig, OllamaClient};
 use serde_json::Value;
 use tokio::time::{sleep, Duration};
 
@@ -327,9 +327,13 @@ impl Session {
     /// Enable the local-model paraphrase path. The engine remains
     /// correct without it: every LLM output is linted, and any failure
     /// falls back to the seeded variant.
-    pub fn with_llm(mut self, endpoint: &str, model: &str) -> Self {
-        self.llm = Some(OllamaClient::new(endpoint, model, Duration::from_secs(60)));
-        self
+    pub fn with_llm(mut self, config: &LlmConfig) -> Result<Self, String> {
+        self.llm = Some(
+            config
+                .client(Duration::from_secs(60))
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(self)
     }
 
     /// Override the external canary token explicitly. Normal server runs

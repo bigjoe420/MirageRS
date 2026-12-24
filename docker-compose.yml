@@ -33,6 +33,7 @@ services:
       MIRAGE_PERSONA: /opt/mirage/personas/staging.yaml
       MIRAGE_DB: /data/mirage.db
       MIRAGE_LLM_URL: http://ollama:11434
+      MIRAGE_LLM_ALLOWED_URL: http://ollama:11434
       MIRAGE_LLM_MODEL: qwen2.5:3b
     volumes:
       - ./personas:/personas:ro
@@ -63,6 +64,7 @@ services:
       MIRAGE_SEED: tier3-run
       MAX_TURNS: "14"
       MIRAGE_LLM_URL: http://ollama:11434
+      MIRAGE_LLM_ALLOWED_URL: http://ollama:11434
       MIRAGE_LLM_MODEL: qwen2.5:3b
     volumes:
       - tier3-data:/data

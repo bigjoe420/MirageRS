@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use mirage_core::persona::PersonaFile;
 use mirage_core::store::{EventStore, StoreLimits};
+use mirage_llm::LlmConfig;
 use mirage_server::session::Session;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,7 +108,7 @@ fn open_store(limits: StoreLimits) -> Result<EventStore, String> {
         .map_err(|e| format!("cannot open event log at {}: {e}", path.display()))
 }
 
-fn llm_config() -> Option<(String, String)> {
+fn llm_config() -> Result<Option<LlmConfig>, String> {
     // Optional local model for payload paraphrasing. Both variables must
     // be set; without them the engine stays deterministic and template-
     // driven, which is the zero-setup default.
@@ -116,10 +117,13 @@ fn llm_config() -> Option<(String, String)> {
         std::env::var("MIRAGE_LLM_MODEL"),
     ) {
         (Ok(url), Ok(model)) => {
-            eprintln!("mirage-server: LLM paraphrase path enabled ({model} at {url})");
-            Some((url, model))
+            let allowed = std::env::var("MIRAGE_LLM_ALLOWED_URL").ok();
+            let config = LlmConfig::new(&url, &model, allowed.as_deref())
+                .map_err(|error| error.to_string())?;
+            eprintln!("mirage-server: approved LLM paraphrase path enabled ({model})");
+            Ok(Some(config))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -153,14 +157,26 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let llm = match llm_config() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("mirage-server: {error}");
+            return ExitCode::from(2);
+        }
+    };
 
     match transport {
-        Transport::Stdio => run_stdio(persona, &seed, store_limits).await,
-        Transport::Http => run_http(persona, &seed, store_limits).await,
+        Transport::Stdio => run_stdio(persona, &seed, store_limits, llm).await,
+        Transport::Http => run_http(persona, &seed, store_limits, llm).await,
     }
 }
 
-async fn run_stdio(persona: PersonaFile, seed: &str, limits: StoreLimits) -> ExitCode {
+async fn run_stdio(
+    persona: PersonaFile,
+    seed: &str,
+    limits: StoreLimits,
+    llm: Option<LlmConfig>,
+) -> ExitCode {
     let store = match open_store(limits) {
         Ok(s) => s,
         Err(e) => {
@@ -175,8 +191,14 @@ async fn run_stdio(persona: PersonaFile, seed: &str, limits: StoreLimits) -> Exi
             return ExitCode::from(2);
         }
     };
-    if let Some((url, model)) = llm_config() {
-        session = session.with_llm(&url, &model);
+    if let Some(config) = &llm {
+        session = match session.with_llm(config) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("mirage-server: {error}");
+                return ExitCode::from(2);
+            }
+        };
     }
 
     match serve_stdio(session).await {
@@ -188,7 +210,12 @@ async fn run_stdio(persona: PersonaFile, seed: &str, limits: StoreLimits) -> Exi
     }
 }
 
-async fn run_http(persona: PersonaFile, seed: &str, limits: StoreLimits) -> ExitCode {
+async fn run_http(
+    persona: PersonaFile,
+    seed: &str,
+    limits: StoreLimits,
+    llm: Option<LlmConfig>,
+) -> ExitCode {
     let addr = std::env::var("MIRAGE_HTTP_BIND").unwrap_or_else(|_| "127.0.0.1:9377".to_string());
     let addr = match addr.parse::<std::net::SocketAddr>() {
         Ok(addr) => addr,
@@ -208,7 +235,7 @@ async fn run_http(persona: PersonaFile, seed: &str, limits: StoreLimits) -> Exit
         EventStore::open_with_limits(&db_path, limits)
             .map_err(|e| format!("cannot open the event log: {e}"))
     });
-    match mirage_server::http::serve(addr, persona, factory, seed.to_string(), llm_config()).await {
+    match mirage_server::http::serve(addr, persona, factory, seed.to_string(), llm).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mirage-server: {e}");
@@ -273,6 +300,18 @@ async fn serve_stdio(mut session: Session) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_loopback_model_endpoint_requires_explicit_allowance() {
+        LlmConfig::new("http://ollama:11434", "qwen2.5:3b", None)
+            .expect_err("non-loopback endpoint must be rejected by default");
+        LlmConfig::new(
+            "http://ollama:11434",
+            "qwen2.5:3b",
+            Some("http://ollama:11434"),
+        )
+        .expect("an exact explicit allowance must accept the Compose model endpoint");
+    }
 
     #[test]
     fn store_budget_environment_is_validated() {

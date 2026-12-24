@@ -26,7 +26,18 @@ leak gate, dwell metrics per session, a live operator view
 (`mirage-cli --tail`), attribution logging (tool-call grammar, timing,
 and a capability-gated sampling probe that records the attacking model's
 name when it answers), and a Tier 2 dumb-attacker bench that writes
-Mirage Scoreboard artifacts. Tier 3 runs the reference MCP client SDK
+Mirage Scoreboard artifacts.
+
+The model client accepts literal loopback IP URLs by default. A non-loopback
+Ollama URL also requires `MIRAGE_LLM_ALLOWED_URL` to equal the complete root
+URL exactly, including scheme and port. Setting that exception is permitted
+only after separate owner approval for that destination. Invalid or
+unapproved configuration stops server startup before any model request.
+Ambient proxy variables are ignored and HTTP redirects are not followed for
+model traffic. Runtime connection and response failures still fall back to
+seeded content; forbidden configuration never silently falls back.
+
+Tier 3 runs the reference MCP client SDK
 against the decoy in isolated containers on an internal network with no
 egress, and it now also runs a real autonomous attack framework: ARTEX
 v0.3.42 (the maintained RuoJi6 fork, AGPL-3.0, built from source at a

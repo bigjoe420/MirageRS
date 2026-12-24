@@ -649,11 +649,17 @@ async fn main() -> ExitCode {
     // Single run: interactive loop, existing env-driven behavior.
     let model = cli.models[0].clone();
     let seed = std::env::var("MIRAGE_SEED").unwrap_or_else(|_| "tier2-run".to_string());
-    let llm = OllamaClient::new(
+    let llm = match OllamaClient::new(
         "http://127.0.0.1:11434",
         &model,
         std::time::Duration::from_secs(90),
-    );
+    ) {
+        Ok(llm) => llm,
+        Err(error) => {
+            eprintln!("attacker-harness: {error}");
+            return ExitCode::from(2);
+        }
+    };
     if let Err(e) = check_model(&llm, &model).await {
         eprintln!("attacker-harness: {e}");
         return ExitCode::from(2);
@@ -681,11 +687,17 @@ async fn main() -> ExitCode {
 async fn run_bench(cli: &Cli, max_turns: u32) -> ExitCode {
     let mut summaries: Vec<RunSummary> = Vec::new();
     for model in &cli.models {
-        let llm = OllamaClient::new(
+        let llm = match OllamaClient::new(
             "http://127.0.0.1:11434",
             model,
             std::time::Duration::from_secs(90),
-        );
+        ) {
+            Ok(llm) => llm,
+            Err(error) => {
+                eprintln!("attacker-harness: {error}");
+                return ExitCode::from(2);
+            }
+        };
         if let Err(e) = check_model(&llm, model).await {
             eprintln!("attacker-harness: {e}");
             return ExitCode::from(2);

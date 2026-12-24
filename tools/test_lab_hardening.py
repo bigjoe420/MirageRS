@@ -26,6 +26,19 @@ class LabHardeningPolicyTests(unittest.TestCase):
         seed = (ROOT / "tier3" / "artex_seed.py").read_text(encoding="utf-8")
         self.assertNotIn('"mirage-lab"', seed)
 
+    def test_model_endpoint_exceptions_are_exact_and_explicit(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        self.assertEqual(
+            compose.count("MIRAGE_LLM_URL: http://ollama:11434"),
+            2,
+        )
+        self.assertEqual(
+            compose.count("MIRAGE_LLM_ALLOWED_URL: http://ollama:11434"),
+            2,
+        )
+        self.assertNotIn("MIRAGE_LLM_ALLOWED_URL: \"*\"", compose)
+        self.assertNotIn("MIRAGE_LLM_ALLOWED_URL: '*'", compose)
+
     def test_every_lab_service_has_runtime_boundaries(self):
         compose = COMPOSE.read_text(encoding="utf-8")
         services = compose.split("services:\n", 1)[1].split("\nnetworks:", 1)[0]

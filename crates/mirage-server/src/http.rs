@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use mirage_core::persona::PersonaFile;
 use mirage_core::rng::{seed_from_str, SeedRng};
 use mirage_core::store::EventStore;
+use mirage_llm::LlmConfig;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -90,7 +91,7 @@ pub async fn serve(
     persona: PersonaFile,
     store_factory: StoreFactory,
     seed_label: String,
-    llm: Option<(String, String)>,
+    llm: Option<LlmConfig>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .await
@@ -165,7 +166,7 @@ pub async fn run(
     persona: PersonaFile,
     store_factory: StoreFactory,
     seed_label: String,
-    llm: Option<(String, String)>,
+    llm: Option<LlmConfig>,
 ) -> Result<(), String> {
     let policy = HttpPolicy::from_env(
         listener
@@ -288,7 +289,7 @@ impl SessionEntry {
 struct HttpServer {
     persona: PersonaFile,
     seed_label: String,
-    llm: Option<(String, String)>,
+    llm: Option<LlmConfig>,
     store_factory: StoreFactory,
     policy: HttpPolicy,
     sessions: StdMutex<HashMap<String, Arc<SessionEntry>>>,
@@ -347,8 +348,12 @@ impl HttpServer {
             CreateSessionError::Internal(format!("cannot start a deception session: {e}"))
         })?
         .on_wire(WireTransport::Http);
-        if let Some((url, model)) = &self.llm {
-            session = session.with_llm(url, model);
+        if let Some(config) = &self.llm {
+            session = session.with_llm(config).map_err(|error| {
+                CreateSessionError::Internal(format!(
+                    "cannot start the approved local model path: {error}"
+                ))
+            })?;
         }
         let entry = Arc::new(SessionEntry::new(session));
         sessions.insert(id.clone(), Arc::clone(&entry));
