@@ -48,7 +48,8 @@ class LabHardeningPolicyTests(unittest.TestCase):
             capabilities,
             {"ALL", "CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"},
         )
-        self.assertIn("artex-pgdata:/var/lib/postgresql/data", database)
+        self.assertIn("artex-pgdata:/var/lib/postgresql\n", database)
+        self.assertNotIn("artex-pgdata:/var/lib/postgresql/data", database)
         self.assertIn("/run/postgresql", database)
 
     def test_initializer_generates_unique_hex_credentials(self):
