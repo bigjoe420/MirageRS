@@ -6,7 +6,7 @@
 
 **Architecture:** Keep `PersonaFile::load_yaml(&str)` as the sole parsing boundary. Add a pre-parse UTF-8 byte limit, then pass explicit parser budgets and strict duplicate/tag policies to `serde-saphyr`; regenerate the lockfile through Cargo rather than editing it.
 
-**Tech Stack:** Rust 1.100, Serde, `serde-saphyr =3.0.0` with only `deserialize`, Cargo, Docker-gated Linux test execution.
+**Tech Stack:** Rust 1.100, Serde, `serde-saphyr =3.0.0` with only `deserialize`, `serde_path_to_error =0.1.20`, Cargo, Docker-gated Linux test execution.
 
 ## Global Constraints
 
@@ -132,9 +132,12 @@ Add these tests inside the existing `mod tests`; retain every existing test unch
 
     #[test]
     fn unsupported_tags_are_rejected() {
-        let text = "persona: !include\n  id: staging\n  name: test\n";
+        let text = "persona:\n  id: staging\n  name: !include test\n";
         let err = PersonaFile::load_yaml(text).expect_err("include tag must fail");
-        assert!(matches!(err, PersonaError::Yaml { .. }));
+        assert!(
+            err.to_string().contains("unsupported tag `!include`"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -160,6 +163,7 @@ payloads:
         let valid = text.replace("variants: [*identity]", "variants: [\"deploy\"]");
         let persona = PersonaFile::load_yaml(&valid).expect("merge syntax parses");
         assert_eq!(persona.persona.id, "merged");
+        assert_eq!(persona.entry_tools[1].name, "read_deploy_log");
         assert_eq!(persona.entry_tools[1].description, "Read the runbook");
         assert_eq!(persona.payload_variants("runbook"), &["deploy".to_string()]);
     }
@@ -214,6 +218,8 @@ In `crates/mirage-core/Cargo.toml`, replace the YAML comment and dependency with
 # deserialization only. The crate forbids unsafe code in its own source;
 # that claim does not extend to transitive dependencies. No network access.
 serde-saphyr.workspace = true
+# Serde error paths for readable persona diagnostics; no network access.
+serde_path_to_error = "=0.1.20"
 ```
 
 - [ ] **Step 3: Implement the byte cap, budgets, and error variant**
@@ -278,9 +284,21 @@ Replace `load_yaml` with:
             duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
             reject_unsupported_tags: true,
             with_snippet: false,
+            strict_booleans: true,
+            null_as_string: true,
         };
-        serde_saphyr::from_str_with_options(text, options).map_err(|e| PersonaError::Yaml {
-            source: e.to_string(),
+        let mut path = None;
+        serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
+            serde_path_to_error::deserialize(de).map_err(|error| {
+                path = Some(error.path().to_string());
+                error.into_inner()
+            })
+        })
+        .map_err(|e| PersonaError::Yaml {
+            source: match path {
+                Some(path) if path != "." => format!("{path}: {e}"),
+                _ => e.to_string(),
+            },
         })
     }
 ```

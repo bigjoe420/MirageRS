@@ -166,9 +166,21 @@ impl PersonaFile {
             },
             duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
             reject_unsupported_tags: true,
+            strict_booleans: true,
+            null_as_string: true,
         };
-        serde_saphyr::from_str_with_options(text, options).map_err(|e| PersonaError::Yaml {
-            source: e.to_string(),
+        let mut path = None;
+        serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
+            serde_path_to_error::deserialize(de).map_err(|error| {
+                path = Some(error.path().to_string());
+                error.into_inner()
+            })
+        })
+        .map_err(|e| PersonaError::Yaml {
+            source: match path {
+                Some(path) if path != "." => format!("{path}: {e}"),
+                _ => e.to_string(),
+            },
         })
     }
 
@@ -279,6 +291,48 @@ mod tests {
     }
 
     #[test]
+    fn null_and_boolean_scalars_keep_yaml_12_compatibility() {
+        let text = r#"
+persona:
+  id: compatibility
+  name: Compatibility
+  synthetic: false
+  domain: null
+  voice: ~
+canary: null
+facts:
+  blank:
+  explicit_null: null
+  tilde: ~
+"#;
+        let persona =
+            PersonaFile::load_yaml(text).expect("standard null and boolean scalars parse");
+        assert!(!persona.persona.synthetic);
+        assert_eq!(persona.persona.domain, None);
+        assert_eq!(persona.persona.voice, None);
+        assert!(persona.canary.is_none());
+        assert_eq!(persona.facts["blank"], "");
+        assert_eq!(persona.facts["explicit_null"], "null");
+        assert_eq!(persona.facts["tilde"], "~");
+
+        let empty_facts = "persona:\n  id: empty-facts\n  name: Empty Facts\nfacts:\n";
+        let persona = PersonaFile::load_yaml(empty_facts)
+            .expect("empty facts mapping parses as a collection");
+        assert!(persona.facts.is_empty());
+
+        for legacy_boolean in ["yes", "no", "on", "off"] {
+            let legacy = text.replace("synthetic: false", &format!("synthetic: {legacy_boolean}"));
+            assert!(
+                matches!(
+                    PersonaFile::load_yaml(&legacy),
+                    Err(PersonaError::Yaml { .. })
+                ),
+                "YAML 1.1 boolean spelling {legacy_boolean:?} must not be inferred"
+            );
+        }
+    }
+
+    #[test]
     fn visibility_follows_the_unlock_chain() {
         let persona = PersonaFile::load_yaml(STAGING).expect("parse");
         let mut satisfied = BTreeSet::new();
@@ -354,6 +408,26 @@ entry_tools:
             message.contains("line") && message.contains("column"),
             "parser error should retain a line and column location: {message}"
         );
+    }
+
+    #[test]
+    fn yaml_type_errors_include_field_path_and_location_without_excerpts() {
+        let text = "persona:\n  id: staging\n  name: {secret: PRIVATE_MARKER}\n";
+        let message = PersonaFile::load_yaml(text).unwrap_err().to_string();
+        assert!(message.contains("persona.name"), "{message}");
+        assert!(
+            message.contains("line") && message.contains("column"),
+            "{message}"
+        );
+        assert!(!message.contains("PRIVATE_MARKER"), "{message}");
+    }
+
+    #[test]
+    fn yaml_rejects_multiple_documents() {
+        let text =
+            "persona:\n  id: first\n  name: First\n---\npersona:\n  id: second\n  name: Second\n";
+        let message = PersonaFile::load_yaml(text).unwrap_err().to_string();
+        assert!(message.contains("document"), "{message}");
     }
 
     #[test]
@@ -473,9 +547,12 @@ payloads:
 
     #[test]
     fn unsupported_tags_are_rejected() {
-        let text = "persona: !include\n  id: staging\n  name: test\n";
+        let text = "persona:\n  id: staging\n  name: !include test\n";
         let err = PersonaFile::load_yaml(text).expect_err("include tag must fail");
-        assert!(matches!(err, PersonaError::Yaml { .. }));
+        assert!(
+            err.to_string().contains("unsupported tag `!include`"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -501,6 +578,7 @@ payloads:
         let valid = text.replace("variants: [*identity]", "variants: [\"deploy\"]");
         let persona = PersonaFile::load_yaml(&valid).expect("merge syntax parses");
         assert_eq!(persona.persona.id, "merged");
+        assert_eq!(persona.entry_tools[1].name, "read_deploy_log");
         assert_eq!(persona.entry_tools[1].description, "Read the runbook");
         assert_eq!(persona.payload_variants("runbook"), &["deploy".to_string()]);
     }

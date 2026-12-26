@@ -260,7 +260,7 @@ Run the MCP functional test in a new, disposable attacker container only under a
 
 - [ ] **Step 6: Save scan archives with separately confirmed plans**
 
-Create `advisory-scan/inputs-remediated/` in the workspace. Save each exact local image to a target-specific tar with native `image save --output` argv; pull archives for PostgreSQL/Ollama as well. Expected: five nonempty archives whose paths map unambiguously to the five targets. If direct Docker export exceeds the broker timeout, use the existing hash-verifying resumable OCI downloader pattern from `advisory-scan/fetch_ollama_oci.py`; do not treat a wrapper timeout as proof that no output eventually arrived. Verify every OCI blob SHA before scanning. Record `target-identities.json` with exactly the five target keys and each archive's SHA-256 plus ordered OCI config/layer diff IDs; the triage gate must compare every report's ordered `image_metadata.layer_metadata` identities against this manifest.
+Create `advisory-scan/inputs-remediated/` in the workspace. Save each exact local image to a target-specific tar with native `image save --output` argv; pull archives for PostgreSQL/Ollama as well. Expected: five nonempty archives whose paths map unambiguously to the five targets. If direct Docker export exceeds the broker timeout, use the existing hash-verifying resumable OCI downloader pattern from `advisory-scan/fetch_ollama_oci.py`; do not treat a wrapper timeout as proof that no output eventually arrived. Verify every OCI blob SHA before scanning. Record `target-identities.json` with exactly the five target keys and, for each target, the exact immutable `image_digest`, archive SHA-256, and ordered OCI config/layer diff IDs. The immutable image digest must be `sha256:<64-hex>` and identify the exact image that was scanned. The triage gate must compare every report's ordered, non-empty `image_metadata.layer_metadata` identities against this manifest; entries marked `is_empty: true` are metadata-only history entries and must be skipped, not compared as filesystem layers.
 
 ---
 
@@ -297,7 +297,9 @@ postgres-image.json
 ollama-image.json
 ```
 
-Expected: each JSON has `image_metadata`, exact archive target provenance, package groups, and layer-origin details. Retain scanner stderr and timestamps in the local journal, not Git. A timeout requires checking for eventual valid output before rerunning; never overwrite valid evidence with a partial file.
+For each run, record the exact confirmed scanner argv, archive path and hash, image digest, and resulting report hash in the local journal and in that target's `target-identities.json` record (`archive_path` and `report_sha256`). Capture the archive hash before and after the scan and stop if it changes. Preserve this contemporaneous evidence rather than assigning a digest to an old report after the fact. The pinned scanner's image metadata does not itself contain an image digest; matching layer IDs alone cannot distinguish images with identical layers and different configurations. If the scan-to-archive binding cannot be verified from the recorded execution, stop rather than claim the digest was verified.
+
+Expected: each JSON has `image_metadata`, package groups, and layer-origin details, with archive target provenance recorded separately. Retain scanner stderr and timestamps in the local journal, not Git. A timeout requires checking for eventual valid output before rerunning; never overwrite valid evidence with a partial file.
 
 - [ ] **Step 3: Produce before/after comparisons without double counting**
 
@@ -374,6 +376,13 @@ import hashlib
 import json
 from pathlib import Path
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 root = Path("advisory-scan/results-remediated")
 out = Path("advisory-scan/results-remediated/residual-triage.csv")
 targets = ("mirage", "attacker", "artex", "postgres", "ollama")
@@ -385,9 +394,16 @@ acceptance_path = Path("advisory-scan/results-remediated/owner-acceptance.json")
 accepted = set()
 if acceptance_path.exists():
     records = json.loads(acceptance_path.read_text(encoding="utf-8"))["advisories"]
+    for record in records:
+        if set(record) != {"target", "image_digest", "package", "installed", "advisories"}:
+            raise SystemExit("Invalid owner-acceptance record: exact fields required")
+        target = record["target"]
+        if target not in identities or record["image_digest"] != identities[target].get("image_digest"):
+            raise SystemExit(f"Owner acceptance identity mismatch: {target}")
     accepted = {
         (
             record["target"],
+            record["image_digest"],
             record["package"],
             record["installed"],
             tuple(sorted(record["advisories"])),
@@ -411,13 +427,30 @@ for target in targets:
     layers = data.get("image_metadata", {}).get("layer_metadata")
     if not isinstance(layers, list) or not layers:
         raise SystemExit(f"Missing image layer metadata: {path}")
-    diff_ids = [layer.get("diff_id") for layer in layers]
     expected = identities[target]
+    image_digest = expected.get("image_digest", "")
+    if not isinstance(image_digest, str) or len(image_digest) != 71 or not image_digest.startswith("sha256:") or any(c not in "0123456789abcdef" for c in image_digest[7:]):
+        raise SystemExit(f"Invalid exact image digest for {target}")
+    diff_ids = [
+        layer.get("diff_id")
+        for layer in layers
+        if layer.get("is_empty") is not True
+    ]
+    if not diff_ids or any(not isinstance(diff_id, str) or not diff_id for diff_id in diff_ids):
+        raise SystemExit(f"Missing filesystem layer identity for {target}")
     if diff_ids != expected.get("diff_ids"):
         raise SystemExit(f"Image identity does not match recorded archive: {path}")
     archive_sha256 = expected.get("archive_sha256", "")
     if len(archive_sha256) != 64 or any(c not in "0123456789abcdef" for c in archive_sha256):
         raise SystemExit(f"Invalid archive SHA-256 for {target}")
+    archive_path = expected.get("archive_path")
+    report_sha256 = expected.get("report_sha256")
+    if not isinstance(archive_path, str) or not Path(archive_path).is_file():
+        raise SystemExit(f"Missing recorded archive for {target}")
+    if sha256_file(Path(archive_path)) != archive_sha256:
+        raise SystemExit(f"Archive hash mismatch for {target}")
+    if not isinstance(report_sha256, str) or sha256_file(path) != report_sha256:
+        raise SystemExit(f"Report hash mismatch for {target}")
     for result in data["results"]:
         for package in result.get("packages", []):
             meta = package["package"]
@@ -440,7 +473,7 @@ for target in targets:
                 analysis = group.get("experimental_analysis", {})
                 unimportant = any(value.get("unimportant") for value in analysis.values())
                 core = target in {"mirage", "attacker", "ollama"}
-                acceptance_key = (target, meta.get("name", ""), meta.get("version", ""), tuple(sorted(ids)))
+                acceptance_key = (target, image_digest, meta.get("name", ""), meta.get("version", ""), tuple(sorted(ids)))
                 explicitly_accepted = acceptance_key in accepted
                 disposition = "research-only; unsupported"
                 if core and fixed:
@@ -450,11 +483,12 @@ for target in targets:
                     disposition = "BLOCK: explicit owner acceptance required"
                     blocking.extend(ids)
                 elif core and severity >= 7:
-                    disposition = "accepted Critical/High residual with exact target/package/version/advisory approval"
+                    disposition = "accepted Critical/High residual with exact digest/target/package/version/advisory approval"
                 elif core:
                     disposition = "accepted lower-severity residual after target-specific review"
                 rows.append({
                     "target": target,
+                    "image_digest": image_digest,
                     "ecosystem": meta.get("ecosystem", ""),
                     "package": meta.get("name", ""),
                     "installed": meta.get("version", ""),
@@ -477,7 +511,7 @@ if blocking:
 PY
 ```
 
-Expected: the gate fails closed on any missing report, missing/non-array `results`, absent layer metadata, identity mismatch, or invalid archive hash. CSV contains every residual group and SHA-256 lines for every evidence file. Zero rows is valid only if all five verified raw scans genuinely have no findings. Each owner-acceptance record must exactly match target, package name, installed version, and the complete advisory-ID group; accepted Critical/High rows receive a distinct disposition rather than a lower-severity label. Review each accepted row's actual exposure; replace the generic draft rationale in the committed Markdown with target-specific evidence. Do not use `scanner_unimportant` alone as acceptance.
+Expected: the gate fails closed on any missing report, missing/non-array `results`, absent layer metadata, identity mismatch, invalid archive hash, or invalid exact image digest. Metadata-only entries with `is_empty: true` are skipped before filesystem-layer identity comparison; entries that are not marked empty must retain an ID. CSV contains every residual group, exact image digest, and SHA-256 lines for every evidence file. Zero rows is valid only if all five verified raw scans genuinely have no findings. Each owner-acceptance record must exactly match target, exact image digest, package name, installed version, and the complete advisory-ID group; an approval is not transferable to another digest or target. Accepted Critical/High rows receive a distinct disposition rather than a lower-severity label. Review each accepted row's actual exposure; replace the generic draft rationale in the committed Markdown with target-specific evidence. Do not use `scanner_unimportant` alone as acceptance.
 
 - [ ] **Step 2: Write the final report structure and complete every field from observed evidence**
 

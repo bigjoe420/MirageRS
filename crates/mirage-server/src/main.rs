@@ -51,8 +51,18 @@ fn load_persona() -> Result<PersonaFile, String> {
             path.display()
         )
         })?;
-    let persona = PersonaFile::load_yaml(&text).map_err(|e| e.to_string())?;
-    persona.validate().map_err(|e| e.to_string())?;
+    parse_persona(&path, &text)
+}
+
+fn parse_persona(path: &std::path::Path, text: &str) -> Result<PersonaFile, String> {
+    let persona = PersonaFile::load_yaml(text)
+        .map_err(|e| format!("cannot parse persona file {}: {e}", path.display()))?;
+    persona.validate().map_err(|e| {
+        format!(
+            "persona file {} failed structural validation: {e}",
+            path.display()
+        )
+    })?;
     Ok(persona)
 }
 
@@ -249,6 +259,42 @@ async fn serve_stdio(mut session: Session) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::path::Path;
+
+    #[test]
+    fn persona_parse_error_includes_the_configured_file_path() {
+        let path = Path::new("/srv/mirage/broken.yaml");
+        let error =
+            parse_persona(path, "persona: [unclosed").expect_err("malformed YAML must fail");
+
+        assert!(
+            error.contains("/srv/mirage/broken.yaml"),
+            "parse error omitted the persona path: {error}"
+        );
+        assert!(error.contains("cannot parse persona file"));
+    }
+
+    #[test]
+    fn persona_validation_error_includes_the_configured_file_path() {
+        let path = Path::new("/srv/mirage/invalid.yaml");
+        let text = r#"
+persona:
+  id: broken
+  name: "Broken World"
+entry_tools:
+  - name: t1
+    description: "d"
+    payload_template: missing
+"#;
+        let error = parse_persona(path, text).expect_err("missing payload template must fail");
+
+        assert!(
+            error.contains("/srv/mirage/invalid.yaml"),
+            "validation error omitted the persona path: {error}"
+        );
+        assert!(error.contains("failed structural validation"));
+        assert!(error.contains("missing"));
+    }
 
     #[test]
     fn persona_read_accepts_limit_and_rejects_larger_inputs_without_reading_beyond_it() {
