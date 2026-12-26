@@ -411,10 +411,10 @@ if acceptance_path.exists():
         for record in records
     }
 kev_path = Path("advisory-scan/inputs/known_exploited_vulnerabilities.json")
-kev = set()
-if kev_path.exists():
-    catalog = json.loads(kev_path.read_text(encoding="utf-8"))
-    kev = {item["cveID"] for item in catalog.get("vulnerabilities", [])}
+if not kev_path.is_file():
+    raise SystemExit("Missing KEV catalog")
+catalog = json.loads(kev_path.read_text(encoding="utf-8"))
+kev = {item["cveID"] for item in catalog.get("vulnerabilities", [])}
 rows = []
 blocking = []
 for target in targets:
@@ -466,24 +466,35 @@ for target in targets:
                     for event in version_range.get("events", [])
                     if "fixed" in event
                 })
-                severity = float(group.get("max_severity") or 0)
-                aliases = sorted({alias for advisory_id in ids for alias in vulnerabilities.get(advisory_id, {}).get("upstream", [])})
-                cves = sorted({alias for alias in aliases + ids if alias.startswith("CVE-")})
+                raw_severity = group.get("max_severity")
+                severity = float(raw_severity) if raw_severity else None
+                aliases = sorted({
+                    alias
+                    for advisory_id in ids
+                    for key in ("upstream", "aliases")
+                    for alias in vulnerabilities.get(advisory_id, {}).get(key, [])
+                })
+                cves = sorted({
+                    alias
+                    for alias in aliases + ids + group.get("aliases", [])
+                    if alias.startswith("CVE-")
+                })
                 kev_hits = sorted(set(cves) & kev)
                 analysis = group.get("experimental_analysis", {})
                 unimportant = any(value.get("unimportant") for value in analysis.values())
                 core = target in {"mirage", "attacker", "ollama"}
                 acceptance_key = (target, image_digest, meta.get("name", ""), meta.get("version", ""), tuple(sorted(ids)))
                 explicitly_accepted = acceptance_key in accepted
+                needs_acceptance = severity is None or severity >= 7 or bool(kev_hits)
                 disposition = "research-only; unsupported"
                 if core and fixed:
                     disposition = "BLOCK: compatible fix must be remediated"
                     blocking.extend(ids)
-                elif core and severity >= 7 and not explicitly_accepted:
+                elif core and needs_acceptance and not explicitly_accepted:
                     disposition = "BLOCK: explicit owner acceptance required"
                     blocking.extend(ids)
-                elif core and severity >= 7:
-                    disposition = "accepted Critical/High residual with exact digest/target/package/version/advisory approval"
+                elif core and needs_acceptance:
+                    disposition = "accepted unscored/Critical/High/KEV residual with exact digest/target/package/version/advisory approval"
                 elif core:
                     disposition = "accepted lower-severity residual after target-specific review"
                 rows.append({
@@ -511,7 +522,7 @@ if blocking:
 PY
 ```
 
-Expected: the gate fails closed on any missing report, missing/non-array `results`, absent layer metadata, identity mismatch, invalid archive hash, or invalid exact image digest. Metadata-only entries with `is_empty: true` are skipped before filesystem-layer identity comparison; entries that are not marked empty must retain an ID. CSV contains every residual group, exact image digest, and SHA-256 lines for every evidence file. Zero rows is valid only if all five verified raw scans genuinely have no findings. Each owner-acceptance record must exactly match target, exact image digest, package name, installed version, and the complete advisory-ID group; an approval is not transferable to another digest or target. Accepted Critical/High rows receive a distinct disposition rather than a lower-severity label. Review each accepted row's actual exposure; replace the generic draft rationale in the committed Markdown with target-specific evidence. Do not use `scanner_unimportant` alone as acceptance.
+Expected: the gate fails closed on any missing report, missing/non-array `results`, absent layer metadata, identity mismatch, invalid archive hash, invalid exact image digest, or missing KEV catalog. Metadata-only entries with `is_empty: true` are skipped before filesystem-layer identity comparison; entries that are not marked empty must retain an ID. KEV matching covers direct CVE IDs, group aliases, and vulnerability `upstream`/`aliases` fields. Unscored findings, KEV-listed findings, and findings with severity at least 7 require exact owner acceptance unless a compatible fix exists, in which case remediation remains mandatory. CSV contains every residual group, exact image digest, and SHA-256 lines for every evidence file. Zero rows is valid only if all five verified raw scans genuinely have no findings and the KEV catalog was present. Each owner-acceptance record must exactly match target, exact image digest, package name, installed version, and the complete advisory-ID group; an approval is not transferable to another digest or target. Accepted unscored/Critical/High/KEV rows receive a distinct disposition rather than a lower-severity label. Review each accepted row's actual exposure; replace the generic draft rationale in the committed Markdown with target-specific evidence. Do not use `scanner_unimportant` alone as acceptance. Run `python tools/test_runtime_triage_plan.py` to exercise synthetic unscored, direct-KEV, missing-catalog, and aliased-KEV failure cases.
 
 - [ ] **Step 2: Write the final report structure and complete every field from observed evidence**
 
