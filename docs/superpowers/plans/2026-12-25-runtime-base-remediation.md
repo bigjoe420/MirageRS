@@ -260,7 +260,7 @@ Run the MCP functional test in a new, disposable attacker container only under a
 
 - [ ] **Step 6: Save scan archives with separately confirmed plans**
 
-Create `advisory-scan/inputs-remediated/` in the workspace. Save each exact local image to a target-specific tar with native `image save --output` argv; pull archives for PostgreSQL/Ollama as well. Expected: five nonempty archives whose paths map unambiguously to the five targets. If direct Docker export exceeds the broker timeout, use the existing hash-verifying resumable OCI downloader pattern from `advisory-scan/fetch_ollama_oci.py`; do not treat a wrapper timeout as proof that no output eventually arrived. Verify every OCI blob SHA before scanning.
+Create `advisory-scan/inputs-remediated/` in the workspace. Save each exact local image to a target-specific tar with native `image save --output` argv; pull archives for PostgreSQL/Ollama as well. Expected: five nonempty archives whose paths map unambiguously to the five targets. If direct Docker export exceeds the broker timeout, use the existing hash-verifying resumable OCI downloader pattern from `advisory-scan/fetch_ollama_oci.py`; do not treat a wrapper timeout as proof that no output eventually arrived. Verify every OCI blob SHA before scanning. Record `target-identities.json` with exactly the five target keys and each archive's SHA-256 plus ordered OCI config/layer diff IDs; the triage gate must compare every report's ordered `image_metadata.layer_metadata` identities against this manifest.
 
 ---
 
@@ -376,10 +376,24 @@ from pathlib import Path
 
 root = Path("advisory-scan/results-remediated")
 out = Path("advisory-scan/results-remediated/residual-triage.csv")
+targets = ("mirage", "attacker", "artex", "postgres", "ollama")
+identity_path = Path("advisory-scan/inputs-remediated/target-identities.json")
+identities = json.loads(identity_path.read_text(encoding="utf-8"))
+if set(identities) != set(targets):
+    raise SystemExit("Target identity manifest must cover exactly all five images")
 acceptance_path = Path("advisory-scan/results-remediated/owner-acceptance.json")
 accepted = set()
 if acceptance_path.exists():
-    accepted = set(json.loads(acceptance_path.read_text(encoding="utf-8"))["advisories"])
+    records = json.loads(acceptance_path.read_text(encoding="utf-8"))["advisories"]
+    accepted = {
+        (
+            record["target"],
+            record["package"],
+            record["installed"],
+            tuple(sorted(record["advisories"])),
+        )
+        for record in records
+    }
 kev_path = Path("advisory-scan/inputs/known_exploited_vulnerabilities.json")
 kev = set()
 if kev_path.exists():
@@ -387,10 +401,24 @@ if kev_path.exists():
     kev = {item["cveID"] for item in catalog.get("vulnerabilities", [])}
 rows = []
 blocking = []
-for path in sorted(root.glob("*-image.json")):
-    target = path.name.removesuffix("-image.json")
+for target in targets:
+    path = root / f"{target}-image.json"
+    if not path.is_file():
+        raise SystemExit(f"Missing required image report: {path}")
     data = json.loads(path.read_text(encoding="utf-8"))
-    for result in data.get("results", []):
+    if not isinstance(data.get("results"), list):
+        raise SystemExit(f"Invalid or incomplete results array: {path}")
+    layers = data.get("image_metadata", {}).get("layer_metadata")
+    if not isinstance(layers, list) or not layers:
+        raise SystemExit(f"Missing image layer metadata: {path}")
+    diff_ids = [layer.get("diff_id") for layer in layers]
+    expected = identities[target]
+    if diff_ids != expected.get("diff_ids"):
+        raise SystemExit(f"Image identity does not match recorded archive: {path}")
+    archive_sha256 = expected.get("archive_sha256", "")
+    if len(archive_sha256) != 64 or any(c not in "0123456789abcdef" for c in archive_sha256):
+        raise SystemExit(f"Invalid archive SHA-256 for {target}")
+    for result in data["results"]:
         for package in result.get("packages", []):
             meta = package["package"]
             vulnerabilities = {v["id"]: v for v in package.get("vulnerabilities", [])}
@@ -412,13 +440,17 @@ for path in sorted(root.glob("*-image.json")):
                 analysis = group.get("experimental_analysis", {})
                 unimportant = any(value.get("unimportant") for value in analysis.values())
                 core = target in {"mirage", "attacker", "ollama"}
+                acceptance_key = (target, meta.get("name", ""), meta.get("version", ""), tuple(sorted(ids)))
+                explicitly_accepted = acceptance_key in accepted
                 disposition = "research-only; unsupported"
                 if core and fixed:
                     disposition = "BLOCK: compatible fix must be remediated"
                     blocking.extend(ids)
-                elif core and severity >= 7 and not set(ids) & accepted:
+                elif core and severity >= 7 and not explicitly_accepted:
                     disposition = "BLOCK: explicit owner acceptance required"
                     blocking.extend(ids)
+                elif core and severity >= 7:
+                    disposition = "accepted Critical/High residual with exact target/package/version/advisory approval"
                 elif core:
                     disposition = "accepted lower-severity residual after target-specific review"
                 rows.append({
@@ -445,7 +477,7 @@ if blocking:
 PY
 ```
 
-Expected: CSV contains every residual group and SHA-256 lines for every evidence file. Zero rows is valid only if the raw scans genuinely have no findings. Review each accepted row's actual exposure; replace the generic draft rationale in the committed Markdown with target-specific evidence. Do not use `scanner_unimportant` alone as acceptance.
+Expected: the gate fails closed on any missing report, missing/non-array `results`, absent layer metadata, identity mismatch, or invalid archive hash. CSV contains every residual group and SHA-256 lines for every evidence file. Zero rows is valid only if all five verified raw scans genuinely have no findings. Each owner-acceptance record must exactly match target, package name, installed version, and the complete advisory-ID group; accepted Critical/High rows receive a distinct disposition rather than a lower-severity label. Review each accepted row's actual exposure; replace the generic draft rationale in the committed Markdown with target-specific evidence. Do not use `scanner_unimportant` alone as acceptance.
 
 - [ ] **Step 2: Write the final report structure and complete every field from observed evidence**
 
