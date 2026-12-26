@@ -73,7 +73,8 @@ Add these tests inside the existing `mod tests`; retain every existing test unch
 
     #[test]
     fn duplicate_keys_are_rejected_readably() {
-        let text = "persona:\n  id: first\n  id: second\n  name: Duplicate\n";
+        let text =
+            "persona:\n  id: staging\n  name: Duplicate\nfacts:\n  same: first\n  same: second\n";
         let err = PersonaFile::load_yaml(text).expect_err("duplicate key must fail");
         assert!(matches!(err, PersonaError::Yaml { .. }));
         let message = err.to_string();
@@ -83,10 +84,19 @@ Add these tests inside the existing `mod tests`; retain every existing test unch
 
     #[test]
     fn excessive_nesting_hits_a_budget_without_panicking() {
-        let text = format!("{}value{}", "[".repeat(80), "]".repeat(80));
+        let mut text = String::from("persona:\n  id: staging\n  name: Deep\nextra:\n");
+        for depth in 1..40 {
+            text.push_str(&format!("{}nested:\n", "  ".repeat(depth)));
+        }
+        text.push_str(&format!("{}value\n", "  ".repeat(40)));
         let err = PersonaFile::load_yaml(&text).expect_err("deep input must fail");
-        assert!(matches!(err, PersonaError::Yaml { .. }));
-        assert!(!err.to_string().is_empty());
+        let message = err.to_string();
+        assert!(
+            message.contains("budget breached: Depth"),
+            "deep nesting must hit the depth budget, got: {message}"
+        );
+        let shallow = "persona:\n  id: staging\n  name: Deep\nextra:\n  nested: value\n";
+        PersonaFile::load_yaml(shallow).expect("shallow payload must load");
     }
 
     #[test]
@@ -96,8 +106,28 @@ Add these tests inside the existing `mod tests`; retain every existing test unch
             text.push_str(&format!("  fact{index}: *id\n"));
         }
         let err = PersonaFile::load_yaml(&text).expect_err("alias budget must fail");
-        assert!(matches!(err, PersonaError::Yaml { .. }));
-        assert!(!err.to_string().is_empty());
+        let message = err.to_string();
+        assert!(
+            message.contains("budget breached: Aliases"),
+            "alias count must hit the alias budget, got: {message}"
+        );
+    }
+
+    #[test]
+    fn expanded_alias_scalar_bytes_hit_a_separate_budget() {
+        let blob = "x".repeat(35_000);
+        let mut text = format!(
+            "persona:\n  id: staging\n  name: Scalar Budget\npayloads:\n  p:\n    variants:\n      - &blob \"{blob}\"\n"
+        );
+        for _ in 0..30 {
+            text.push_str("      - *blob\n");
+        }
+        let err = PersonaFile::load_yaml(&text).expect_err("expanded scalar budget must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("budget breached: ScalarBytes"),
+            "expanded scalar bytes must hit their budget, got: {message}"
+        );
     }
 
     #[test]
@@ -243,11 +273,11 @@ Replace `load_yaml` with:
                 max_documents: 1,
                 max_nodes: 20_000,
                 max_total_scalar_bytes: MAX_PERSONA_BYTES,
-                max_total_comment_bytes: 64 * 1024,
                 max_merge_keys: 64,
             },
             duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
             reject_unsupported_tags: true,
+            with_snippet: false,
         };
         serde_saphyr::from_str_with_options(text, options).map_err(|e| PersonaError::Yaml {
             source: e.to_string(),
@@ -255,7 +285,7 @@ Replace `load_yaml` with:
     }
 ```
 
-The chosen limits allow at least 16 times the shipped fixture's bytes while bounding depth, replay, node/event counts, comments, merges, and scalar storage. Includes remain unavailable both by feature and by `max_inclusion_depth: 0`.
+The chosen limits allow at least 16 times the shipped fixture's bytes while bounding depth, replay, node/event counts, merges, and scalar storage. The whole-input cap also bounds comments; the separate comment budget requires the disabled `comments` feature. Includes remain unavailable both by feature and by `max_inclusion_depth: 0`.
 
 - [ ] **Step 4: Regenerate the lockfile using Cargo, not a text editor**
 

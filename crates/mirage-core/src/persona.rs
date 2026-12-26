@@ -148,6 +148,7 @@ impl PersonaFile {
             });
         }
         let options = serde_saphyr::options! {
+            with_snippet: false,
             budget: serde_saphyr::budget! {
                 max_reader_input_bytes: Some(MAX_PERSONA_BYTES),
                 flow_nesting_limit: 32,
@@ -340,6 +341,22 @@ entry_tools:
     }
 
     #[test]
+    fn yaml_errors_do_not_render_source_excerpts() {
+        let text =
+            "persona:\n  id: staging\n  name: Excerpt\nfacts: {secret: EXCERPT_SECRET_MARKER, broken: *missing_anchor}\n";
+        let err = PersonaFile::load_yaml(text).expect_err("unknown alias must fail");
+        let message = err.to_string();
+        assert!(
+            !message.contains("EXCERPT_SECRET_MARKER"),
+            "parser error exposed adjacent secret content: {message}"
+        );
+        assert!(
+            message.contains("line") && message.contains("column"),
+            "parser error should retain a line and column location: {message}"
+        );
+    }
+
+    #[test]
     fn dangling_unlock_dependency_is_caught() {
         let text = r#"
 persona:
@@ -396,7 +413,8 @@ payloads:
 
     #[test]
     fn duplicate_keys_are_rejected_readably() {
-        let text = "persona:\n  id: first\n  id: second\n  name: Duplicate\n";
+        let text =
+            "persona:\n  id: staging\n  name: Duplicate\nfacts:\n  same: first\n  same: second\n";
         let err = PersonaFile::load_yaml(text).expect_err("duplicate key must fail");
         assert!(matches!(err, PersonaError::Yaml { .. }));
         let message = err.to_string();
@@ -406,10 +424,20 @@ payloads:
 
     #[test]
     fn excessive_nesting_hits_a_budget_without_panicking() {
-        let text = format!("{}value{}", "[".repeat(80), "]".repeat(80));
+        let mut text = String::from("persona:\n  id: staging\n  name: Deep\nextra:\n");
+        for depth in 1..40 {
+            text.push_str(&format!("{}nested:\n", "  ".repeat(depth)));
+        }
+        text.push_str(&format!("{}value\n", "  ".repeat(40)));
         let err = PersonaFile::load_yaml(&text).expect_err("deep input must fail");
-        assert!(matches!(err, PersonaError::Yaml { .. }));
-        assert!(!err.to_string().is_empty());
+        let message = err.to_string();
+        assert!(
+            message.contains("budget breached: Depth"),
+            "deep nesting must hit the depth budget, got: {message}"
+        );
+
+        let shallow = "persona:\n  id: staging\n  name: Deep\nextra:\n  nested: value\n";
+        PersonaFile::load_yaml(shallow).expect("shallow payload must load");
     }
 
     #[test]
@@ -419,8 +447,28 @@ payloads:
             text.push_str(&format!("  fact{index}: *id\n"));
         }
         let err = PersonaFile::load_yaml(&text).expect_err("alias budget must fail");
-        assert!(matches!(err, PersonaError::Yaml { .. }));
-        assert!(!err.to_string().is_empty());
+        let message = err.to_string();
+        assert!(
+            message.contains("budget breached: Aliases"),
+            "alias count must hit the alias budget, got: {message}"
+        );
+    }
+
+    #[test]
+    fn expanded_alias_scalar_bytes_hit_a_separate_budget() {
+        let blob = "x".repeat(35_000);
+        let mut text = format!(
+            "persona:\n  id: staging\n  name: Scalar Budget\npayloads:\n  p:\n    variants:\n      - &blob \"{blob}\"\n"
+        );
+        for _ in 0..30 {
+            text.push_str("      - *blob\n");
+        }
+        let err = PersonaFile::load_yaml(&text).expect_err("expanded scalar budget must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("budget breached: ScalarBytes"),
+            "expanded scalar bytes must hit their budget, got: {message}"
+        );
     }
 
     #[test]

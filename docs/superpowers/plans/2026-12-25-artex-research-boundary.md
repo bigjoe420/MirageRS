@@ -12,7 +12,8 @@
 
 - Build this PR from the squash-merged safe-YAML PR; do not combine parser or base-digest changes here.
 - Supported core services are exactly `mirage`, `attacker`, `ollama`, and setup-only `pull-model`; MirageRS uses SQLite.
-- ARTEX, `artex-db`, and `artex-seed` require both `-f research/artex/docker-compose.yml` and `--profile artex`.
+- ARTEX, `artex-db`, and `artex-seed` require `-f research/artex/docker-compose.yml`; `--profile artex` is optional filtering for untargeted starts.
+- The explicit override is the boundary. Compose profiles opt in only the services that declare them and filter untargeted starts; an explicit service target can bypass profile filtering. Every ARTEX/PostgreSQL service in the research override must declare `profiles: ["artex"]`, and the default Compose file must contain no unprofiled ARTEX or PostgreSQL service.
 - Preserve non-root execution, read-only roots, capability restrictions, resource limits, internal networking, generated credentials, pinned sources, and health dependencies.
 - ARTEX remains research-only with 158 source advisory groups: 8 Go, 16 api-recon npm, and 134 web npm. Never claim refreshed bases remediate these application findings.
 - npm findings affect build-time and static-browser exposure, not a running Next.js server; ARTEX Go findings remain runtime findings in the compiled binary.
@@ -427,8 +428,9 @@ volumes:
 Create `research/artex/docker-compose.yml` with:
 
 ```yaml
-# RESEARCH ONLY. Requires the root Compose file, --project-directory .,
-# and --profile artex. See README.md in this directory before running.
+# RESEARCH ONLY. Requires the root Compose file and --project-directory .
+# The override is the boundary; --profile artex filters untargeted starts.
+# Explicit service targets can bypass profile filtering. See README.md before use.
 services:
   artex-db:
     profiles: ["artex"]
@@ -646,7 +648,8 @@ integrity badge above reflects that run.
 > **Research code is not a supported distribution.** The optional ARTEX
 > integration under `research/artex/` is research-only and is not part of the
 > supported MirageRS distribution. It retains documented upstream Go/npm
-> advisories and requires an explicit Compose override and `artex` profile.
+> advisories and requires an explicit Compose override; the `artex` profile
+> filters untargeted starts only and does not replace the override boundary.
 > GitHub automatic source archives include that research code. A curated release
 > must allowlist supported files and exclude `research/`; if an automatic source
 > archive itself will be offered as the supported product, ARTEX must first move

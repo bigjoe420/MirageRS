@@ -4,11 +4,12 @@
 //! corrupted-config friction on the wire. Every session lands in the
 //! append-only event log either way.
 
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use mirage_core::persona::PersonaFile;
+use mirage_core::persona::{PersonaFile, MAX_PERSONA_BYTES};
 use mirage_core::store::EventStore;
 use mirage_server::session::Session;
 
@@ -42,15 +43,36 @@ fn load_persona() -> Result<PersonaFile, String> {
     let path = std::env::var("MIRAGE_PERSONA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("personas/staging.yaml"));
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        format!(
+    let text = std::fs::File::open(&path)
+        .and_then(read_persona_text)
+        .map_err(|e| {
+            format!(
             "cannot read persona file {}: {e}. Set MIRAGE_PERSONA to a valid persona YAML file.",
             path.display()
         )
-    })?;
+        })?;
     let persona = PersonaFile::load_yaml(&text).map_err(|e| e.to_string())?;
     persona.validate().map_err(|e| e.to_string())?;
     Ok(persona)
+}
+
+fn read_persona_text(reader: impl Read) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_PERSONA_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_PERSONA_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("persona file is too large: exceeds the {MAX_PERSONA_BYTES}-byte limit"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 fn open_store() -> Result<EventStore, String> {
@@ -221,4 +243,43 @@ async fn serve_stdio(mut session: Session) -> Result<(), String> {
     session.finish();
     eprintln!("mirage-server: session {session_id} recorded");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn persona_read_accepts_limit_and_rejects_larger_inputs_without_reading_beyond_it() {
+        let mut yaml = include_str!("../../../personas/staging.yaml")
+            .as_bytes()
+            .to_vec();
+        yaml.extend_from_slice(b"\n#");
+        yaml.resize(MAX_PERSONA_BYTES, b'x');
+        let text = read_persona_text(Cursor::new(&yaml)).expect("exact limit is readable");
+        let persona = PersonaFile::load_yaml(&text).expect("exact limit parses");
+        persona.validate().expect("exact limit validates");
+
+        yaml.extend_from_slice(&[0xff; 10]);
+        let mut reader = Cursor::new(yaml);
+        let error = read_persona_text(&mut reader).expect_err("oversized input must fail");
+        assert!(error.to_string().contains("too large"), "{error}");
+        assert_eq!(reader.position(), (MAX_PERSONA_BYTES + 1) as u64);
+    }
+
+    #[test]
+    fn persona_read_rejects_invalid_utf8_and_propagates_read_errors() {
+        let error = read_persona_text(Cursor::new([0xff])).expect_err("invalid UTF-8 must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        struct BrokenReader;
+        impl Read for BrokenReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read failure"))
+            }
+        }
+        let error = read_persona_text(BrokenReader).expect_err("read failure must propagate");
+        assert_eq!(error.to_string(), "read failure");
+    }
 }

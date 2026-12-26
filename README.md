@@ -135,7 +135,7 @@ telemetry-driven rules, not machine learning.
 Useful environment overrides (see `.env.example` for the full list):
 `MIRAGE_SEED` picks the session seed, `MIRAGE_DB` sets the event log
 path (defaults to a file in the system temp directory),
-`MIRAGE_PERSONA` points at a different persona YAML, and
+`MIRAGE_PERSONA` points at a different persona YAML (maximum 1 MiB), and
 `MIRAGE_HTTP_BIND` sets the listen address for `mirage-server http`
 (default `127.0.0.1:9377`). The HTTP listener independently caps request
 bodies at 64 KiB, JSON-RPC batches at 32 frames, headers at 16 KiB,
