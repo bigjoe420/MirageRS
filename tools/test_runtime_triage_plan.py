@@ -31,17 +31,29 @@ def digest_file(path):
 
 
 class RuntimeTriagePlanTests(unittest.TestCase):
-    def make_workspace(self, root, *, kev=True, group=None, vulnerabilities=None):
+    def make_workspace(
+        self,
+        root,
+        *,
+        include_kev=True,
+        catalog_entries=None,
+        group=None,
+        vulnerabilities=None,
+    ):
         results = root / "advisory-scan/results-remediated"
         inputs = root / "advisory-scan/inputs-remediated"
         catalog = root / "advisory-scan/inputs"
         results.mkdir(parents=True)
         inputs.mkdir(parents=True)
         catalog.mkdir(parents=True)
-        if kev:
+        if include_kev:
+            entries = (
+                [{"cveID": "CVE-2026-0001"}]
+                if catalog_entries is None
+                else catalog_entries
+            )
             (catalog / "known_exploited_vulnerabilities.json").write_text(
-                json.dumps({"vulnerabilities": [{"cveID": "CVE-2026-0001"}]}),
-                encoding="utf-8",
+                json.dumps({"vulnerabilities": entries}), encoding="utf-8"
             )
 
         identities = {}
@@ -97,34 +109,93 @@ class RuntimeTriagePlanTests(unittest.TestCase):
             check=False,
         )
 
-    def assert_blocked(self, **kwargs):
+    def assert_blocked(self, expected, **kwargs):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.make_workspace(root, **kwargs)
             completed = self.run_triage(root)
+            output = completed.stdout + completed.stderr
             self.assertNotEqual(
                 completed.returncode,
                 0,
                 f"Gate failed open\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
             )
+            self.assertIn(expected, output)
+
+    def test_clean_scan_exits_successfully(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_workspace(root)
+            completed = self.run_triage(root)
+            self.assertEqual(
+                completed.returncode,
+                0,
+                f"Clean scan was rejected\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+            )
+            self.assertIn("residual rows: 0 blocking IDs: 0", completed.stdout)
 
     def test_unscored_core_finding_requires_acceptance(self):
-        self.assert_blocked(group={"ids": ["GHSA-unscored"], "max_severity": ""})
+        self.assert_blocked(
+            "Remediation gate is not satisfied: GHSA-unscored",
+            group={"ids": ["GHSA-unscored"], "max_severity": ""},
+        )
 
     def test_known_exploited_core_finding_requires_acceptance(self):
         self.assert_blocked(
+            "Remediation gate is not satisfied: CVE-2026-0001",
             group={"ids": ["CVE-2026-0001"], "max_severity": "4.0"},
             vulnerabilities=[{"id": "CVE-2026-0001"}],
         )
 
     def test_missing_kev_catalog_fails_closed(self):
-        self.assert_blocked(kev=False, group=None)
+        self.assert_blocked("Missing KEV catalog", include_kev=False)
+
+    def test_empty_kev_catalog_fails_closed(self):
+        self.assert_blocked("Empty or invalid KEV catalog", catalog_entries=[])
 
     def test_kev_match_includes_advisory_aliases(self):
         self.assert_blocked(
+            "Remediation gate is not satisfied: GO-2026-0001",
             group={"ids": ["GO-2026-0001"], "max_severity": "4.0"},
             vulnerabilities=[
                 {"id": "GO-2026-0001", "aliases": ["CVE-2026-0001"]}
+            ],
+        )
+
+    def test_kev_match_includes_group_aliases(self):
+        self.assert_blocked(
+            "Remediation gate is not satisfied: GO-2026-0001",
+            group={
+                "ids": ["GO-2026-0001"],
+                "aliases": ["CVE-2026-0001"],
+                "max_severity": "4.0",
+            },
+            vulnerabilities=[{"id": "GO-2026-0001"}],
+        )
+
+    def test_kev_match_includes_upstream(self):
+        self.assert_blocked(
+            "Remediation gate is not satisfied: GO-2026-0001",
+            group={"ids": ["GO-2026-0001"], "max_severity": "4.0"},
+            vulnerabilities=[
+                {"id": "GO-2026-0001", "upstream": ["CVE-2026-0001"]}
+            ],
+        )
+
+    def test_compatible_fix_still_blocks_low_severity_finding(self):
+        self.assert_blocked(
+            "Remediation gate is not satisfied: GHSA-fixed",
+            group={"ids": ["GHSA-fixed"], "max_severity": "2.0"},
+            vulnerabilities=[
+                {
+                    "id": "GHSA-fixed",
+                    "affected": [
+                        {
+                            "package": {"ecosystem": "Go"},
+                            "ranges": [{"events": [{"fixed": "1.0.1"}]}],
+                        }
+                    ],
+                }
             ],
         )
 
