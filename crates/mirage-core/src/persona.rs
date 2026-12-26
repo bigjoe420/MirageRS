@@ -369,7 +369,7 @@ payloads:
     #[test]
     fn shipped_personas_are_far_below_the_byte_limit() {
         assert!(STAGING.len() < MAX_PERSONA_BYTES / 16);
-        assert_eq!(STAGING.len(), 7_890);
+        assert_eq!(STAGING.replace("\r\n", "\n").len(), 7_715);
     }
 
     #[test]
