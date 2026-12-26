@@ -41,6 +41,8 @@ jobs:
         run: python3 tools/test_supply_chain.py
       - name: Enforce disposable-lab hardening
         run: python3 tools/test_lab_hardening.py
+      - name: Enforce fail-closed runtime triage
+        run: python3 tools/test_runtime_triage_plan.py
       - name: Run the workspace test suite
         run: cargo test --workspace
       - name: Enforce the zero-warning clippy bar
