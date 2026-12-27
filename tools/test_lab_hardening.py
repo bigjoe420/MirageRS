@@ -95,9 +95,29 @@ def render_compose(research=False):
 
 
 class LabHardeningPolicyTests(unittest.TestCase):
+    def assert_declared_topology(self, config):
+        net = dict(config["networks"]["mirage-net"])
+        net.pop("ipam", None)
+        self.assertEqual(net, {"name": config["name"] + "_mirage-net", "internal": True})
+        for key, volume in (config.get("volumes") or {}).items():
+            self.assertEqual(volume, {"name": config["name"] + "_" + key})
+
     def assert_hardening_boundaries(self, services):
+        allowed = set(
+            "build cap_add cap_drop command cpus depends_on entrypoint "
+            "environment healthcheck image mem_limit networks pids_limit profiles "
+            "read_only security_opt tmpfs volumes".split()
+        )
         for name, service in services.items():
             with self.subTest(service=name):
+                self.assertLessEqual(set(service), allowed)
+                if "build" in service:
+                    self.assertLessEqual(
+                        set(service["build"]), {"context", "dockerfile"}
+                    )
+                    self.assertEqual(
+                        service["build"].get("network"), None
+                    )
                 self.assertEqual(service.get("cap_drop"), ["ALL"])
                 self.assertEqual(
                     set(service.get("cap_add") or []), EXPECTED_CAP_ADD.get(name, set())
@@ -107,8 +127,6 @@ class LabHardeningPolicyTests(unittest.TestCase):
                 )
                 self.assertIs(service.get("read_only"), True)
                 self.assertFalse(service.get("privileged", False))
-                for forbidden in ("ports", "network_mode", "pid"):
-                    self.assertFalse(service.get(forbidden), f"{forbidden} must be unset")
                 self.assertIsNone(service.get("user"))
                 self.assertGreater(service.get("cpus") or 0, 0)
                 self.assertTrue(service.get("mem_limit"))
@@ -128,6 +146,8 @@ class LabHardeningPolicyTests(unittest.TestCase):
                         )
                 for mount in mounts.values():
                     self.assertNotIn("docker.sock", mount["target"].lower())
+                if name == "artex-seed":
+                    self.assertIs(mounts["/decoy-log"].get("read_only"), True)
 
     def test_default_compose_contains_only_supported_core(self):
         config = render_compose(False)
@@ -136,7 +156,7 @@ class LabHardeningPolicyTests(unittest.TestCase):
         for stray in STRAY_COMPOSE_FILES:
             self.assertFalse((ROOT / stray).exists(), f"stray Compose file: {stray}")
         self.assertNotRegex(COMPOSE.read_text(encoding="utf-8"), r"(?m)^include:")
-        self.assertTrue(config["networks"]["mirage-net"].get("internal") is True)
+        self.assert_declared_topology(config)
         for name, service in services.items():
             expected_networks = {"default"} if name == "pull-model" else {"mirage-net"}
             self.assertEqual(set(service.get("networks") or {}), expected_networks)
@@ -161,17 +181,19 @@ class LabHardeningPolicyTests(unittest.TestCase):
         for name in RESEARCH_SERVICES:
             self.assertEqual(services[name].get("profiles"), ["artex"])
             self.assertEqual(set(services[name].get("networks") or {}), {"mirage-net"})
-        self.assertIs(config["networks"]["mirage-net"].get("internal"), True)
+        self.assert_declared_topology(config)
         self.assertEqual(
             services["artex"]["depends_on"]["artex-db"]["condition"], "service_healthy"
         )
+        for name, dockerfile in (
+            ("artex", "research/artex/artex.Dockerfile"),
+            ("artex-seed", "tier3/Dockerfile"),
+            ("attacker", "tier3/Dockerfile"),
+            ("mirage", "Dockerfile"),
+        ):
+            self.assertEqual(services[name]["build"]["dockerfile"], dockerfile)
         self.assertTrue(
             Path(services["artex"]["build"]["context"]).resolve() == ROOT.resolve()
-        )
-        self.assertTrue(
-            services["artex"]["build"]["dockerfile"].endswith(
-                "research/artex/artex.Dockerfile"
-            )
         )
         self.assertEqual(
             services["artex-seed"]["entrypoint"],
@@ -179,6 +201,7 @@ class LabHardeningPolicyTests(unittest.TestCase):
         )
         mounts = {m["target"]: m for m in services["artex-seed"]["volumes"]}
         self.assertIs(mounts["/research/artex"].get("read_only"), True)
+        self.assertIs(mounts["/decoy-log"].get("read_only"), True)
         self.assert_hardening_boundaries(services)
 
     def test_every_core_and_research_service_has_runtime_boundaries(self):
