@@ -41,3 +41,13 @@ updates:
     directory: "/tier3"
     schedule:
       interval: "weekly"
+
+  - package-ecosystem: "docker"
+    directory: "/research/artex"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "docker-compose"
+    directory: "/research/artex"
+    schedule:
+      interval: "weekly"
