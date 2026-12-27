@@ -256,7 +256,7 @@ Run read-only inspect plans for all five targets. Expected:
 - ARTEX final config user is `1000`, entrypoint `/app/start.sh`.
 - PostgreSQL/Ollama `RepoDigests` match the pulled immutable references.
 
-Run the MCP functional test in a new, disposable attacker container only under a separately confirmed `run` plan with no external network and a writable `/data` volume. Expected: both `tier3/test_mcp_migration.py` tests pass, including the moved ARTEX seed import and real MCP notification/unlock flow. Do not reuse an application container or mount the Docker socket.
+Run the MCP functional test in a new, disposable attacker container only under a separately confirmed `run` plan with no external network and a writable `/data` volume. Bind-mount the repository's `tier3/` directory read-only at `/tier3` and `research/artex/` read-only at `/research/artex`, and invoke `python /tier3/test_mcp_migration.py` with working directory `/tier3` (and `PYTHONPATH=/tier3` so `client.py` resolves); `Path(__file__).resolve().parents[1]` is then `/`, resolving the seed to `/research/artex/artex_seed.py`. Expected: both `tier3/test_mcp_migration.py` tests pass, including the moved ARTEX seed import and real MCP notification/unlock flow. Do not reuse an application container or mount the Docker socket.
 
 - [ ] **Step 6: Save scan archives with separately confirmed plans**
 

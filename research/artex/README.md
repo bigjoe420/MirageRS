@@ -31,8 +31,10 @@ the repository rather than this subdirectory.
 python3 tools/init_lab_secrets.py
 docker compose --project-directory . --env-file scratch/lab/lab.env \
   --profile setup run --rm pull-model
-# Ensure Ollama serves qwen2.5:7b for the ARTEX brain, then start the isolated
-# decoy, model, database, and ARTEX services without publishing host ports:
+docker compose --project-directory . --env-file scratch/lab/lab.env \
+  --profile setup run --rm -e MODEL=qwen2.5:7b pull-model
+# Start the isolated decoy, model, database, and ARTEX services on the internal
+# network without publishing host ports (qwen2.5:7b was pulled above):
 docker compose --project-directory . --env-file scratch/lab/lab.env \
   -f docker-compose.yml -f research/artex/docker-compose.yml \
   --profile artex up -d mirage ollama artex-db artex
@@ -40,6 +42,10 @@ docker compose --project-directory . --env-file scratch/lab/lab.env \
 docker compose --project-directory . --env-file scratch/lab/lab.env \
   -f docker-compose.yml -f research/artex/docker-compose.yml \
   --profile artex run --rm artex-seed
+# Tear down the research stack explicitly (both Compose files and profile):
+docker compose --project-directory . --env-file scratch/lab/lab.env \
+  -f docker-compose.yml -f research/artex/docker-compose.yml \
+  --profile artex down
 ```
 
 The generator refuses to overwrite credentials and never prints them. The run

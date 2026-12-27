@@ -17,12 +17,17 @@ CORE_SERVICES = {"mirage", "attacker", "ollama", "pull-model"}
 RESEARCH_SERVICES = {"artex-db", "artex", "artex-seed"}
 
 
+def _uncommented(text):
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    return "\n".join(lines) + "\n"
+
+
 def service_blocks(path):
-    compose = path.read_text(encoding="utf-8")
+    compose = _uncommented(path.read_text(encoding="utf-8"))
     service_yaml = compose.split("services:\n", 1)[1]
     services = re.split(r"\n(?:networks|volumes):\n", service_yaml, maxsplit=1)[0]
     blocks = re.split(
-        r"^  (?=[a-z][a-z0-9-]*:\n)", services, flags=re.MULTILINE
+        r"^  (?=[a-z][a-z0-9_-]*:\n)", services, flags=re.MULTILINE
     )[1:]
     return {block.split(":", 1)[0]: block for block in blocks}
 
@@ -35,9 +40,18 @@ class LabHardeningPolicyTests(unittest.TestCase):
     def test_default_compose_contains_only_supported_core(self):
         blocks = service_blocks(COMPOSE)
         self.assertEqual(set(blocks), CORE_SERVICES)
-        compose = COMPOSE.read_text(encoding="utf-8")
+        for stray in ("compose.yaml", "compose.yml", "docker-compose.override.yml", "docker-compose.override.yaml"):
+            self.assertFalse((COMPOSE.parent / stray).exists(), f"stray Compose file: {stray}")
+        compose = _uncommented(COMPOSE.read_text(encoding="utf-8"))
         self.assertNotIn("ARTEX_", compose)
         self.assertNotRegex(compose, r"(?m)^\s*image:\s*postgres:")
+        network_section = re.search(
+            r"(?m)^networks:\n(.*?)^volumes:\n", compose, flags=re.DOTALL
+        )
+        self.assertIsNotNone(network_section)
+        self.assertRegex(
+            network_section.group(1), r"(?m)^  mirage-net:\n    internal: true$"
+        )
         volumes = compose.split("\nvolumes:\n", 1)[1]
         self.assertEqual(
             {line.strip().rstrip(":") for line in volumes.splitlines() if line.strip()},
@@ -49,6 +63,8 @@ class LabHardeningPolicyTests(unittest.TestCase):
         self.assertNotIn("profiles:", blocks["ollama"])
 
     def test_research_services_are_explicitly_profile_gated(self):
+        research_compose = _uncommented(RESEARCH_COMPOSE.read_text(encoding="utf-8"))
+        self.assertNotRegex(research_compose, r"(?m)^networks:")
         blocks = service_blocks(RESEARCH_COMPOSE)
         self.assertEqual(set(blocks), RESEARCH_SERVICES)
         for name, block in blocks.items():
@@ -66,15 +82,24 @@ class LabHardeningPolicyTests(unittest.TestCase):
         for path in (COMPOSE, RESEARCH_COMPOSE):
             for name, block in service_blocks(path).items():
                 with self.subTest(file=path.name, service=name):
-                    self.assertIn("cap_drop:\n      - ALL", block)
-                    self.assertIn("no-new-privileges:true", block)
-                    self.assertIn("read_only: true", block)
-                    self.assertRegex(block, r"\bcpus: [0-9]")
-                    self.assertRegex(block, r"\bmem_limit: [0-9]")
-                    self.assertRegex(block, r"\bpids_limit: [0-9]")
+                    self.assertRegex(block, r"(?m)^    cap_drop:\n      - ALL$")
+                    self.assertRegex(block, r"(?m)^      - no-new-privileges:true$")
+                    self.assertRegex(block, r"(?m)^    read_only: true$")
+                    self.assertNotRegex(block, r"(?m)^    privileged:\s*true")
+                    self.assertNotRegex(block, r"(?m)^    ports:")
+                    self.assertNotRegex(block, r"(?m)^    user:\s*root\b")
+                    if "networks:" in block:
+                        padded = block if block.endswith("\n") else block + "\n"
+                        entries = re.findall(
+                            r"(?m)^    networks:\n((?:      [^\n]+\n)+)", padded
+                        )
+                        self.assertEqual(entries, ["      - mirage-net\n"])
+                    self.assertRegex(block, r"(?m)^    cpus: [0-9]")
+                    self.assertRegex(block, r"(?m)^    mem_limit: [0-9]")
+                    self.assertRegex(block, r"(?m)^    pids_limit: [0-9]")
 
     def test_research_requires_generated_credentials(self):
-        compose = RESEARCH_COMPOSE.read_text(encoding="utf-8")
+        compose = _uncommented(RESEARCH_COMPOSE.read_text(encoding="utf-8"))
         self.assertNotIn("POSTGRES_PASSWORD: artex", compose)
         self.assertNotIn("postgres://artex:artex@", compose)
         self.assertNotIn("ARTEX_ADMIN_PASSWORD: mirage-lab", compose)
@@ -108,6 +133,8 @@ class LabHardeningPolicyTests(unittest.TestCase):
             self.assertIn(phrase, research)
         self.assertIn("static export", research)
         self.assertIn("compiled Go binary", research)
+        self.assertIn("MODEL=qwen2.5:7b", research)
+        self.assertIn("--profile artex down", research)
         self.assertIn("automatic source archives", top)
         self.assertIn("separate repository", top)
 
