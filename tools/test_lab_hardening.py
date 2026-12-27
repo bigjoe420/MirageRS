@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Regression checks for supported-core and research-lab isolation."""
 
+import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,91 +17,201 @@ RESEARCH_COMPOSE = ROOT / "research" / "artex" / "docker-compose.yml"
 GENERATOR = ROOT / "tools" / "init_lab_secrets.py"
 CORE_SERVICES = {"mirage", "attacker", "ollama", "pull-model"}
 RESEARCH_SERVICES = {"artex-db", "artex", "artex-seed"}
+STRAY_COMPOSE_FILES = (
+    "compose.yaml",
+    "compose.yml",
+    "compose.override.yml",
+    "compose.override.yaml",
+    "docker-compose.override.yml",
+    "docker-compose.override.yaml",
+)
+EXPECTED_MOUNTS = {
+    "mirage": {
+        "/data": ("volume", "mirage-data"),
+        "/personas": ("bind", ROOT / "personas"),
+    },
+    "attacker": {"/data": ("volume", "tier3-data")},
+    "ollama": {"/root/.ollama": ("volume", "ollama-models")},
+    "pull-model": {"/root/.ollama": ("volume", "ollama-models")},
+    "artex-db": {"/var/lib/postgresql": ("volume", "artex-pgdata")},
+    "artex": {"/app/data": ("volume", "artex-data")},
+    "artex-seed": {
+        "/research/artex": ("bind", ROOT / "research" / "artex"),
+        "/decoy-log": ("volume", "mirage-data"),
+        "/out": ("bind", ROOT / "target" / "bench"),
+    },
+}
+EXPECTED_CAP_ADD = {
+    "artex-db": {"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"},
+}
+
+_CACHE = {}
 
 
-def _uncommented(text):
-    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
-    return "\n".join(lines) + "\n"
+def docker_binary():
+    found = shutil.which("docker")
+    if found:
+        return found
+    fallback = Path(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe")
+    if fallback.is_file():
+        return str(fallback)
+    raise AssertionError("docker CLI with the compose plugin is required for policy tests")
 
 
-def service_blocks(path):
-    compose = _uncommented(path.read_text(encoding="utf-8"))
-    service_yaml = compose.split("services:\n", 1)[1]
-    services = re.split(r"\n(?:networks|volumes):\n", service_yaml, maxsplit=1)[0]
-    blocks = re.split(
-        r"^  (?=[a-z][a-z0-9_-]*:\n)", services, flags=re.MULTILINE
-    )[1:]
-    return {block.split(":", 1)[0]: block for block in blocks}
-
-
-def service_block(path, name):
-    return service_blocks(path)[name]
+def render_compose(research=False):
+    """Return resolved `docker compose config` JSON without reading credentials."""
+    key = bool(research)
+    if key not in _CACHE:
+        command = [
+            docker_binary(),
+            "compose",
+            "--project-directory",
+            str(ROOT),
+            "-f",
+            str(COMPOSE),
+        ]
+        if research:
+            command += [
+                "-f",
+                str(RESEARCH_COMPOSE),
+                "--profile",
+                "artex",
+            ]
+        command += ["config", "--format", "json", "--no-interpolate"]
+        result = subprocess.run(
+            command,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                f"docker compose config failed ({result.returncode}): {result.stderr}"
+            )
+        _CACHE[key] = json.loads(result.stdout)
+    return _CACHE[key]
 
 
 class LabHardeningPolicyTests(unittest.TestCase):
+    def assert_declared_topology(self, config):
+        net = dict(config["networks"]["mirage-net"])
+        net.pop("ipam", None)
+        self.assertEqual(net, {"name": config["name"] + "_mirage-net", "internal": True})
+        for key, volume in (config.get("volumes") or {}).items():
+            self.assertEqual(volume, {"name": config["name"] + "_" + key})
+
+    def assert_hardening_boundaries(self, services):
+        allowed = set(
+            "build cap_add cap_drop command cpus depends_on entrypoint "
+            "environment healthcheck image mem_limit networks pids_limit profiles "
+            "read_only security_opt tmpfs volumes".split()
+        )
+        for name, service in services.items():
+            with self.subTest(service=name):
+                self.assertLessEqual(set(service), allowed)
+                if "build" in service:
+                    self.assertLessEqual(
+                        set(service["build"]), {"context", "dockerfile"}
+                    )
+                    self.assertEqual(
+                        service["build"].get("network"), None
+                    )
+                self.assertEqual(service.get("cap_drop"), ["ALL"])
+                self.assertEqual(
+                    set(service.get("cap_add") or []), EXPECTED_CAP_ADD.get(name, set())
+                )
+                self.assertEqual(
+                    service.get("security_opt"), ["no-new-privileges:true"]
+                )
+                self.assertIs(service.get("read_only"), True)
+                self.assertFalse(service.get("privileged", False))
+                self.assertIsNone(service.get("user"))
+                self.assertGreater(service.get("cpus") or 0, 0)
+                self.assertTrue(service.get("mem_limit"))
+                self.assertGreater(service.get("pids_limit") or 0, 0)
+
+                mounts = {m["target"]: m for m in service.get("volumes") or []}
+                self.assertEqual(set(mounts), set(EXPECTED_MOUNTS[name]))
+                for target, (kind, expected_source) in EXPECTED_MOUNTS[name].items():
+                    mount = mounts[target]
+                    self.assertEqual(mount.get("type"), kind)
+                    self.assertNotIn("docker.sock", mount.get("source", "").lower())
+                    if kind == "volume":
+                        self.assertEqual(mount.get("source"), expected_source)
+                    else:
+                        self.assertEqual(
+                            Path(mount["source"]).resolve(), expected_source.resolve()
+                        )
+                for mount in mounts.values():
+                    self.assertNotIn("docker.sock", mount["target"].lower())
+                if name == "artex-seed":
+                    self.assertIs(mounts["/decoy-log"].get("read_only"), True)
+
     def test_default_compose_contains_only_supported_core(self):
-        blocks = service_blocks(COMPOSE)
-        self.assertEqual(set(blocks), CORE_SERVICES)
-        for stray in ("compose.yaml", "compose.yml", "docker-compose.override.yml", "docker-compose.override.yaml"):
-            self.assertFalse((COMPOSE.parent / stray).exists(), f"stray Compose file: {stray}")
-        compose = _uncommented(COMPOSE.read_text(encoding="utf-8"))
-        self.assertNotIn("ARTEX_", compose)
-        self.assertNotRegex(compose, r"(?m)^\s*image:\s*postgres:")
-        network_section = re.search(
-            r"(?m)^networks:\n(.*?)^volumes:\n", compose, flags=re.DOTALL
-        )
-        self.assertIsNotNone(network_section)
-        self.assertRegex(
-            network_section.group(1), r"(?m)^  mirage-net:\n    internal: true$"
-        )
-        volumes = compose.split("\nvolumes:\n", 1)[1]
+        config = render_compose(False)
+        services = config["services"]
+        self.assertEqual(set(services), CORE_SERVICES)
+        for stray in STRAY_COMPOSE_FILES:
+            self.assertFalse((ROOT / stray).exists(), f"stray Compose file: {stray}")
+        self.assertNotRegex(COMPOSE.read_text(encoding="utf-8"), r"(?m)^include:")
+        self.assert_declared_topology(config)
+        for name, service in services.items():
+            expected_networks = {"default"} if name == "pull-model" else {"mirage-net"}
+            self.assertEqual(set(service.get("networks") or {}), expected_networks)
+            if name == "pull-model":
+                self.assertEqual(service.get("profiles"), ["setup"])
+            else:
+                self.assertFalse(service.get("profiles"))
+            self.assertNotIn("ARTEX_", json.dumps(service.get("environment") or {}))
+            self.assertFalse(
+                str(service.get("image", "")).startswith("postgres:")
+            )
         self.assertEqual(
-            {line.strip().rstrip(":") for line in volumes.splitlines() if line.strip()},
+            set(config.get("volumes") or {}),
             {"mirage-data", "tier3-data", "ollama-models"},
         )
-        self.assertIn('profiles: ["setup"]', blocks["pull-model"])
-        self.assertNotIn("profiles:", blocks["mirage"])
-        self.assertNotIn("profiles:", blocks["attacker"])
-        self.assertNotIn("profiles:", blocks["ollama"])
+        self.assert_hardening_boundaries(services)
 
     def test_research_services_are_explicitly_profile_gated(self):
-        research_compose = _uncommented(RESEARCH_COMPOSE.read_text(encoding="utf-8"))
-        self.assertNotRegex(research_compose, r"(?m)^networks:")
-        blocks = service_blocks(RESEARCH_COMPOSE)
-        self.assertEqual(set(blocks), RESEARCH_SERVICES)
-        for name, block in blocks.items():
-            with self.subTest(service=name):
-                self.assertIn('profiles: ["artex"]', block)
-                self.assertIn("- mirage-net", block)
-        self.assertIn("condition: service_healthy", blocks["artex"])
-        self.assertIn("dockerfile: research/artex/artex.Dockerfile", blocks["artex"])
-        self.assertIn("dockerfile: tier3/Dockerfile", blocks["artex-seed"])
-        self.assertIn("./research/artex:/research/artex:ro", blocks["artex-seed"])
-        self.assertIn("/research/artex/artex_seed.py", blocks["artex-seed"])
-        self.assertIn("./target/bench:/out", blocks["artex-seed"])
+        config = render_compose(True)
+        services = config["services"]
+        self.assertEqual(set(services), CORE_SERVICES | RESEARCH_SERVICES)
+        for name in RESEARCH_SERVICES:
+            self.assertEqual(services[name].get("profiles"), ["artex"])
+            self.assertEqual(set(services[name].get("networks") or {}), {"mirage-net"})
+        self.assert_declared_topology(config)
+        self.assertEqual(
+            services["artex"]["depends_on"]["artex-db"]["condition"], "service_healthy"
+        )
+        for name, dockerfile in (
+            ("artex", "research/artex/artex.Dockerfile"),
+            ("artex-seed", "tier3/Dockerfile"),
+            ("attacker", "tier3/Dockerfile"),
+            ("mirage", "Dockerfile"),
+        ):
+            self.assertEqual(services[name]["build"]["dockerfile"], dockerfile)
+        self.assertTrue(
+            Path(services["artex"]["build"]["context"]).resolve() == ROOT.resolve()
+        )
+        self.assertEqual(
+            services["artex-seed"]["entrypoint"],
+            ["python", "/research/artex/artex_seed.py"],
+        )
+        mounts = {m["target"]: m for m in services["artex-seed"]["volumes"]}
+        self.assertIs(mounts["/research/artex"].get("read_only"), True)
+        self.assertIs(mounts["/decoy-log"].get("read_only"), True)
+        self.assert_hardening_boundaries(services)
 
     def test_every_core_and_research_service_has_runtime_boundaries(self):
-        for path in (COMPOSE, RESEARCH_COMPOSE):
-            for name, block in service_blocks(path).items():
-                with self.subTest(file=path.name, service=name):
-                    self.assertRegex(block, r"(?m)^    cap_drop:\n      - ALL$")
-                    self.assertRegex(block, r"(?m)^      - no-new-privileges:true$")
-                    self.assertRegex(block, r"(?m)^    read_only: true$")
-                    self.assertNotRegex(block, r"(?m)^    privileged:\s*true")
-                    self.assertNotRegex(block, r"(?m)^    ports:")
-                    self.assertNotRegex(block, r"(?m)^    user:\s*root\b")
-                    if "networks:" in block:
-                        padded = block if block.endswith("\n") else block + "\n"
-                        entries = re.findall(
-                            r"(?m)^    networks:\n((?:      [^\n]+\n)+)", padded
-                        )
-                        self.assertEqual(entries, ["      - mirage-net\n"])
-                    self.assertRegex(block, r"(?m)^    cpus: [0-9]")
-                    self.assertRegex(block, r"(?m)^    mem_limit: [0-9]")
-                    self.assertRegex(block, r"(?m)^    pids_limit: [0-9]")
+        # Covered exhaustively against resolved Compose JSON in the two tests above,
+        # including fields Compose normalizes away from raw YAML spelling.
+        for research in (False, True):
+            self.assert_hardening_boundaries(render_compose(research)["services"])
 
     def test_research_requires_generated_credentials(self):
-        compose = _uncommented(RESEARCH_COMPOSE.read_text(encoding="utf-8"))
+        compose = RESEARCH_COMPOSE.read_text(encoding="utf-8")
         self.assertNotIn("POSTGRES_PASSWORD: artex", compose)
         self.assertNotIn("postgres://artex:artex@", compose)
         self.assertNotIn("ARTEX_ADMIN_PASSWORD: mirage-lab", compose)
@@ -111,15 +223,11 @@ class LabHardeningPolicyTests(unittest.TestCase):
         self.assertNotIn('"mirage-lab"', seed)
 
     def test_postgres_has_only_initialization_capabilities(self):
-        database = service_block(RESEARCH_COMPOSE, "artex-db")
-        capabilities = set(re.findall(r"^      - ([A-Z_]+)$", database, re.MULTILINE))
-        self.assertEqual(
-            capabilities,
-            {"ALL", "CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"},
-        )
-        self.assertIn("artex-pgdata:/var/lib/postgresql\n", database)
-        self.assertNotIn("artex-pgdata:/var/lib/postgresql/data", database)
-        self.assertIn("/run/postgresql", database)
+        database = render_compose(True)["services"]["artex-db"]
+        self.assertEqual(set(database.get("cap_drop") or []), {"ALL"})
+        self.assertEqual(set(database.get("cap_add") or []), EXPECTED_CAP_ADD["artex-db"])
+        self.assertTrue(any(t.startswith("/run/postgresql") for t in database.get("tmpfs", [])))
+        self.assertEqual(database.get("network_mode"), None)
 
     def test_research_warning_and_archive_boundary_are_prominent(self):
         research = (ROOT / "research" / "artex" / "README.md").read_text(
