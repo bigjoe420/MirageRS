@@ -1,0 +1,102 @@
+# RESEARCH ONLY. Requires the root Compose file and --project-directory .
+# The override is the boundary; --profile artex filters untargeted starts.
+# Explicit service targets can bypass profile filtering. See README.md before use.
+services:
+  artex-db:
+    profiles: ["artex"]
+    image: postgres:19-bookworm@sha256:4883da92f5782327992f60b6ce96c4f20040c73bad8486cf8c40f9ed4c0b578b
+    environment:
+      POSTGRES_USER: "${ARTEX_DB_USER:?run python3 tools/init_lab_secrets.py}"
+      POSTGRES_PASSWORD: "${ARTEX_DB_PASSWORD:?run python3 tools/init_lab_secrets.py}"
+      POSTGRES_DB: "${ARTEX_DB_NAME:-artex}"
+    volumes:
+      - artex-pgdata:/var/lib/postgresql
+    tmpfs:
+      - /run/postgresql:size=16m,mode=1777
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 128
+    networks:
+      - mirage-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  artex:
+    profiles: ["artex"]
+    build:
+      context: .
+      dockerfile: research/artex/artex.Dockerfile
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      ARTEX_PG_DSN: "postgres://${ARTEX_DB_USER:?run python3 tools/init_lab_secrets.py}:${ARTEX_DB_PASSWORD:?run python3 tools/init_lab_secrets.py}@artex-db:5432/${ARTEX_DB_NAME:-artex}?sslmode=disable"
+      ARTEX_SANDBOX_MODE: local
+    volumes:
+      - artex-data:/app/data
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 2.0
+    mem_limit: 2g
+    pids_limit: 256
+    networks:
+      - mirage-net
+    depends_on:
+      artex-db:
+        condition: service_healthy
+
+  artex-seed:
+    profiles: ["artex"]
+    build:
+      context: .
+      dockerfile: tier3/Dockerfile
+    entrypoint: ["python", "/research/artex/artex_seed.py"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      ARTEX_URL: http://artex:8787
+      ARTEX_ADMIN_PASSWORD: "${ARTEX_ADMIN_PASSWORD:?run python3 tools/init_lab_secrets.py}"
+      MIRAGE_MODEL: qwen2.5:7b
+      DECOY_DB: /decoy-log/mirage.db
+      TASK_TIMEOUT_SECONDS: "2700"
+      ARTEX_VERSION_LABEL: "v0.3.42 (RuoJi6/ARTEX @ 0225719)"
+    volumes:
+      - ./research/artex:/research/artex:ro
+      - mirage-data:/decoy-log:ro
+      - ./target/bench:/out
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 0.5
+    mem_limit: 512m
+    pids_limit: 64
+    networks:
+      - mirage-net
+    depends_on:
+      - artex
+      - ollama
+
+volumes:
+  artex-pgdata:
+  artex-data:

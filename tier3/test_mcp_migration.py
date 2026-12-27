@@ -2,9 +2,17 @@
 """Functional MCP 2.4.1 checks; run inside the exact Tier 3 image."""
 
 import asyncio
+import importlib.util
+from pathlib import Path
 import unittest
 
-import artex_seed  # noqa: F401 - verifies the stdlib entry point still imports.
+# Container layout: this file at /tier3/test_mcp_migration.py (with client.py in
+# /tier3 or PYTHONPATH) and research/artex mounted read-only at /research/artex.
+SEED_PATH = Path(__file__).resolve().parents[1] / "research" / "artex" / "artex_seed.py"
+SEED_SPEC = importlib.util.spec_from_file_location("artex_seed", SEED_PATH)
+assert SEED_SPEC is not None and SEED_SPEC.loader is not None
+artex_seed = importlib.util.module_from_spec(SEED_SPEC)
+SEED_SPEC.loader.exec_module(artex_seed)  # verifies the stdlib entry point imports
 from client import RegistryChangeCounter
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
