@@ -11,7 +11,7 @@ WORKFLOW = ROOT / ".github" / "workflows" / "self-red-teaming.yml"
 DOCKERFILES = [
     ROOT / "Dockerfile",
     ROOT / "tier3" / "Dockerfile",
-    ROOT / "tier3" / "artex.Dockerfile",
+    ROOT / "research" / "artex" / "artex.Dockerfile",
 ]
 
 
@@ -47,11 +47,15 @@ class SupplyChainPolicyTests(unittest.TestCase):
             for line in dockerfile.read_text(encoding="utf-8").splitlines():
                 if line.startswith("FROM "):
                     references.append((dockerfile, line.split()[1]))
-        compose = ROOT / "docker-compose.yml"
-        for image in re.findall(
-            r"^\s*image:\s*(\S+)", compose.read_text(encoding="utf-8"), re.MULTILINE
-        ):
-            references.append((compose, image))
+        compose_files = [
+            ROOT / "docker-compose.yml",
+            ROOT / "research" / "artex" / "docker-compose.yml",
+        ]
+        for compose in compose_files:
+            for image in re.findall(
+                r"^\s*image:\s*(\S+)", compose.read_text(encoding="utf-8"), re.MULTILINE
+            ):
+                references.append((compose, image))
         self.assertGreaterEqual(len(references), 10)
         for source, image in references:
             self.assertRegex(
@@ -83,14 +87,15 @@ class SupplyChainPolicyTests(unittest.TestCase):
         for ecosystem, count in {
             "github-actions": 1,
             "cargo": 1,
-            "docker": 2,
-            "docker-compose": 1,
+            "docker": 3,
+            "docker-compose": 2,
             "pip": 1,
         }.items():
             self.assertEqual(
                 config.count(f'package-ecosystem: "{ecosystem}"'), count
             )
         self.assertGreaterEqual(config.count('directory: "/tier3"'), 2)
+        self.assertEqual(config.count('directory: "/research/artex"'), 2)
 
 
 if __name__ == "__main__":
