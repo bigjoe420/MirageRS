@@ -11,6 +11,13 @@ environment: decoy tools unlock in stages, the world state stays coherent
 across turns, and every session is recorded for analysis. The goal is to
 hold the attacker, measure the hold, and learn who sent it.
 
+**Security boundary:** MirageRS currently has no trusted-client allowlist or
+bypass and cannot distinguish a legitimate internal agent from a scanner. Do
+not point production or other trusted agents at the decoy. Any future bypass
+must fail closed, record every authentication decision and bypass use in the
+audit log, and use privileged, rotatable credentials; a stolen bypass
+credential would let an attacker skip the deception.
+
 ## Current status
 
 Milestone M2 is code-complete: the decoy server serves the staging
