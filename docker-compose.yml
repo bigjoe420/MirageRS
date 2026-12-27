@@ -65,7 +65,7 @@ services:
       - ollama
 
   ollama:
-    image: ollama/ollama:latest@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d
+    image: ollama/ollama:latest@sha256:e9bc8a42cd42adeb2b53c7d8d0da89044b8f70e4a77980a6cf8093d0f61a96d0
     volumes:
       - ollama-models:/root/.ollama
     tmpfs:
@@ -82,7 +82,7 @@ services:
       - mirage-net
 
   pull-model:
-    image: ollama/ollama:latest@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d
+    image: ollama/ollama:latest@sha256:e9bc8a42cd42adeb2b53c7d8d0da89044b8f70e4a77980a6cf8093d0f61a96d0
     profiles: ["setup"]
     environment:
       MODEL: qwen2.5:3b

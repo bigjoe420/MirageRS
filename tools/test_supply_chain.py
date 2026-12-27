@@ -13,9 +13,43 @@ DOCKERFILES = [
     ROOT / "tier3" / "Dockerfile",
     ROOT / "research" / "artex" / "artex.Dockerfile",
 ]
+EXPECTED_IMAGE_REFERENCES = {
+    "rust:1-bookworm@sha256:0a933300da219c824fb1c34a4ffef9a6579eaab7ddbf175c3f8db68ddab345c6",
+    "debian:bookworm-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b",
+    "python:3.15-slim@sha256:82b100fe5a2c095d1a0fa420414f8a0aff2703543f886fa20938c1b75aceeb20",
+    "node:26-bookworm-slim@sha256:4efb752c7d33702f7c9411ee09342c53b41dacc97fa06620593b20c33521bc7c",
+    "golang:1.27-bookworm@sha256:d0734662b38262ef9459e5e277c06ecc8764b0e0fe423832aad928f1be565a65",
+    "postgres:19-bookworm@sha256:f421e087ff12ad46b3e93ae17172e618f48084308185c87d187140ed3c0bc4ed",
+    "ollama/ollama:latest@sha256:e9bc8a42cd42adeb2b53c7d8d0da89044b8f70e4a77980a6cf8093d0f61a96d0",
+}
 
 
 class SupplyChainPolicyTests(unittest.TestCase):
+    def test_official_bases_match_verified_security_refresh(self):
+        references = set()
+        for dockerfile in DOCKERFILES:
+            for line in dockerfile.read_text(encoding="utf-8").splitlines():
+                if line.startswith("FROM "):
+                    references.add(line.split()[1])
+        for compose in (
+            ROOT / "docker-compose.yml",
+            ROOT / "research" / "artex" / "docker-compose.yml",
+        ):
+            references.update(
+                re.findall(
+                    r"^\s*image:\s*(\S+)",
+                    compose.read_text(encoding="utf-8"),
+                    re.MULTILINE,
+                )
+            )
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        references.update(re.findall(r"ollama/ollama@sha256:[0-9a-f]{64}", workflow))
+        references = {
+            reference.replace("ollama/ollama@", "ollama/ollama:latest@")
+            for reference in references
+        }
+        self.assertEqual(references, EXPECTED_IMAGE_REFERENCES)
+
     def test_actions_and_rust_toolchain_are_immutable(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         references = re.findall(r"\buses:\s*([^\s]+)@([^\s]+)", workflow)

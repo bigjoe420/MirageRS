@@ -118,6 +118,9 @@ class LabHardeningPolicyTests(unittest.TestCase):
                     self.assertEqual(
                         service["build"].get("network"), None
                     )
+                    self.assertEqual(
+                        Path(service["build"]["context"]).resolve(), ROOT.resolve()
+                    )
                 self.assertEqual(service.get("cap_drop"), ["ALL"])
                 self.assertEqual(
                     set(service.get("cap_add") or []), EXPECTED_CAP_ADD.get(name, set())
@@ -148,6 +151,8 @@ class LabHardeningPolicyTests(unittest.TestCase):
                     self.assertNotIn("docker.sock", mount["target"].lower())
                 if name == "artex-seed":
                     self.assertIs(mounts["/decoy-log"].get("read_only"), True)
+                if name == "mirage":
+                    self.assertIs(mounts["/personas"].get("read_only"), True)
 
     def test_default_compose_contains_only_supported_core(self):
         config = render_compose(False)
