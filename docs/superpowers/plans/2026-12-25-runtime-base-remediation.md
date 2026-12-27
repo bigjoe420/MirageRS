@@ -374,6 +374,7 @@ python3 - <<'PY'
 import csv
 import hashlib
 import json
+import re
 from pathlib import Path
 
 def sha256_file(path):
@@ -382,6 +383,17 @@ def sha256_file(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+def semver_key(version):
+    match = re.fullmatch(
+        r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?",
+        version or "",
+    )
+    if not match:
+        return None
+    major, minor, patch = (int(match.group(index)) for index in (1, 2, 3))
+    prerelease = match.group(4)
+    return (major, minor, patch, 0 if prerelease else 1, prerelease or "")
 
 root = Path("advisory-scan/results-remediated")
 out = Path("advisory-scan/results-remediated/residual-triage.csv")
@@ -459,15 +471,31 @@ for target in targets:
             vulnerabilities = {v["id"]: v for v in package.get("vulnerabilities", [])}
             for group in package.get("groups", []):
                 ids = group.get("ids", [])
-                fixed = sorted({
-                    event["fixed"]
+                affected_entries = [
+                    affected
                     for advisory_id in ids
                     for affected in vulnerabilities.get(advisory_id, {}).get("affected", [])
                     if affected.get("package", {}).get("ecosystem") == meta.get("ecosystem")
+                    and affected.get("package", {}).get("name") in (None, "", meta.get("name"))
+                ]
+                fixed = sorted({
+                    event["fixed"]
+                    for affected in affected_entries
                     for version_range in affected.get("ranges", [])
                     for event in version_range.get("events", [])
                     if "fixed" in event
                 })
+                unverifiable_fix_version = False
+                if fixed and meta.get("ecosystem") == "Go":
+                    installed_key = semver_key(meta.get("version"))
+                    if installed_key is not None:
+                        fixed = [
+                            version
+                            for version in fixed
+                            if semver_key(version) is None or semver_key(version) > installed_key
+                        ]
+                    else:
+                        unverifiable_fix_version = True
                 raw_severity = group.get("max_severity")
                 severity = float(raw_severity) if raw_severity else None
                 aliases = sorted({
@@ -487,9 +515,9 @@ for target in targets:
                 core = target in {"mirage", "attacker", "ollama"}
                 acceptance_key = (target, image_digest, meta.get("name", ""), meta.get("version", ""), tuple(sorted(ids)))
                 explicitly_accepted = acceptance_key in accepted
-                needs_acceptance = severity is None or severity >= 7 or bool(kev_hits)
+                needs_acceptance = severity is None or severity >= 7 or bool(kev_hits) or unverifiable_fix_version
                 disposition = "research-only; unsupported"
-                if core and fixed:
+                if core and fixed and not unverifiable_fix_version:
                     disposition = "BLOCK: compatible fix must be remediated"
                     blocking.extend(ids)
                 elif core and needs_acceptance and not explicitly_accepted:
@@ -611,3 +639,16 @@ git push -u origin HEAD
 ```
 
 Open the PR with old/new digest table, per-target scan comparisons, runtime evidence, and explicit residual risks. Request Copilot review, address actionable findings, verify the reviewed head SHA, obtain approval and green protected checks, then squash merge. Completion is not declared while any fix-available core finding or unaccepted Critical/High finding remains.
+
+---
+
+## 2026-12-27 addendum: evidence-driven fix-availability correction (owner-approved)
+
+The owner approved this correction on 2026-12-27 after review of the completed five-target OSV evidence.
+
+The original triage `fixed` computation matched only the OSV ecosystem and ignored installed versions, producing nine false `compatible fix must be remediated` blocks:
+
+- Mirage `zlib 1:1.2.13.dfsg-1+deb12u1` (`DEBIAN-CVE-2023-45853`, CVSS 9.8): the listed fixed version `1.1-8+deb12u1` belongs to `minizip`; `zlib` has no fixed version in Debian:12. Mirage `gnutls28 3.7.9-2+deb12u7` (`DEBIAN-CVE-2011-3389`, unscored): listed fixes belong to `lighttpd`, `nss`, `curl`, `bouncycastle`, and `erlang`; `gnutls28` has no fixed version in Debian:12, 13, or 14.
+- Ollama `github.com/ollama/ollama` `(devel)`: OSV cannot compare `(devel)` and matched seven historical Go advisories with fixed versions `0.1.29`–`0.17.1`. The exact scanned binary contains the strings `0.40.26`, `release`, and `go1.26.12`; upstream `v0.40.26` is the latest release (published 2026-12-24), so every listed fix predates the installed version.
+
+Amended behavior: fixed versions count only when ecosystem and package name match (missing package names remain conservative); Go installed versions at or above every fixed version are not fix-available; unparseable Go installed versions require exact owner acceptance instead of a false fix block. Genuine same-package fixes newer than the installed version still hard-block and cannot be overridden by acceptance. Regression coverage: 16 tests in `tools/test_runtime_triage_plan.py`, including cross-package non-fix, same-package newer fix, Go already-fixed, prerelease ordering, unparseable-version acceptance, and acceptance-cannot-override-genuine-fix.

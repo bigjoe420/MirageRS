@@ -39,6 +39,8 @@ class RuntimeTriagePlanTests(unittest.TestCase):
         catalog_entries=None,
         group=None,
         vulnerabilities=None,
+        package_version="1.0.0",
+        acceptance_records=None,
     ):
         results = root / "advisory-scan/results-remediated"
         inputs = root / "advisory-scan/inputs-remediated"
@@ -67,7 +69,7 @@ class RuntimeTriagePlanTests(unittest.TestCase):
                     {
                         "package": {
                             "name": "example",
-                            "version": "1.0.0",
+                            "version": package_version,
                             "ecosystem": "Go",
                         },
                         "vulnerabilities": vulnerabilities or [],
@@ -98,6 +100,33 @@ class RuntimeTriagePlanTests(unittest.TestCase):
         (inputs / "target-identities.json").write_text(
             json.dumps(identities), encoding="utf-8"
         )
+        if acceptance_records is not None:
+            (results / "owner-acceptance.json").write_text(
+                json.dumps({"advisories": acceptance_records}), encoding="utf-8"
+            )
+
+    def acceptance_record(self, package_version="1.0.0", advisories=("GHSA-fixed",)):
+        return {
+            "target": "mirage",
+            "image_digest": DIGEST,
+            "package": "example",
+            "installed": package_version,
+            "advisories": list(advisories),
+        }
+
+    def assert_clean(self, expected_rows=1, **kwargs):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_workspace(root, **kwargs)
+            completed = self.run_triage(root)
+            self.assertEqual(
+                completed.returncode,
+                0,
+                f"Gate blocked a non-actionable row\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+            )
+            self.assertIn(
+                f"residual rows: {expected_rows} blocking IDs: 0", completed.stdout
+            )
 
     def run_triage(self, root):
         return subprocess.run(
@@ -197,6 +226,134 @@ class RuntimeTriagePlanTests(unittest.TestCase):
                     ],
                 }
             ],
+        )
+
+    def test_cross_package_fixed_version_does_not_block(self):
+        self.assert_clean(
+            group={"ids": ["DEBIAN-CVE-2023-45853"], "max_severity": "4.0"},
+            vulnerabilities=[
+                {
+                    "id": "DEBIAN-CVE-2023-45853",
+                    "affected": [
+                        {
+                            "package": {"ecosystem": "Go", "name": "other-package"},
+                            "ranges": [{"events": [{"fixed": "1.1-8+deb12u1"}]}],
+                        },
+                        {
+                            "package": {"ecosystem": "Go", "name": "example"},
+                            "ranges": [{"events": []}],
+                        },
+                    ],
+                }
+            ],
+        )
+
+    def test_same_package_newer_fixed_version_still_blocks(self):
+        self.assert_blocked(
+            "Remediation gate is not satisfied: GHSA-fixed",
+            group={"ids": ["GHSA-fixed"], "max_severity": "4.0"},
+            vulnerabilities=[
+                {
+                    "id": "GHSA-fixed",
+                    "affected": [
+                        {
+                            "package": {"ecosystem": "Go", "name": "example"},
+                            "ranges": [{"events": [{"fixed": "1.0.1"}]}],
+                        }
+                    ],
+                }
+            ],
+        )
+
+    def test_go_installed_at_or_above_fixed_does_not_block(self):
+        self.assert_clean(
+            group={"ids": ["GHSA-fixed"], "max_severity": "4.0"},
+            vulnerabilities=[
+                {
+                    "id": "GHSA-fixed",
+                    "affected": [
+                        {
+                            "package": {"ecosystem": "Go", "name": "example"},
+                            "ranges": [
+                                {"events": [{"fixed": "0.17.1"}]},
+                                {"events": [{"fixed": "1.0.0"}]},
+                            ],
+                        }
+                    ],
+                }
+            ],
+        )
+
+    def test_go_prerelease_fixed_version_newer_than_installed_blocks(self):
+        self.assert_blocked(
+            "Remediation gate is not satisfied: GHSA-fixed",
+            group={"ids": ["GHSA-fixed"], "max_severity": "4.0"},
+            package_version="1.0.0-ci1",
+            vulnerabilities=[
+                {
+                    "id": "GHSA-fixed",
+                    "affected": [
+                        {
+                            "package": {"ecosystem": "Go", "name": "example"},
+                            "ranges": [{"events": [{"fixed": "1.0.0"}]}],
+                        }
+                    ],
+                }
+            ],
+        )
+
+    def test_unparsable_go_installed_version_requires_acceptance(self):
+        self.assert_blocked(
+            "Remediation gate is not satisfied: GHSA-fixed",
+            group={"ids": ["GHSA-fixed"], "max_severity": "9.1"},
+            package_version="(devel)",
+            vulnerabilities=[
+                {
+                    "id": "GHSA-fixed",
+                    "affected": [
+                        {
+                            "package": {"ecosystem": "Go", "name": "example"},
+                            "ranges": [{"events": [{"fixed": "0.17.1"}]}],
+                        }
+                    ],
+                }
+            ],
+        )
+
+    def test_acceptance_cannot_override_genuine_same_package_fix(self):
+        self.assert_blocked(
+            "Remediation gate is not satisfied: GHSA-fixed",
+            group={"ids": ["GHSA-fixed"], "max_severity": "4.0"},
+            vulnerabilities=[
+                {
+                    "id": "GHSA-fixed",
+                    "affected": [
+                        {
+                            "package": {"ecosystem": "Go", "name": "example"},
+                            "ranges": [{"events": [{"fixed": "1.0.1"}]}],
+                        }
+                    ],
+                }
+            ],
+            acceptance_records=[self.acceptance_record()],
+        )
+
+    def test_unparsable_go_version_with_exact_acceptance_passes(self):
+        self.assert_clean(
+            group={"ids": ["GHSA-fixed"], "max_severity": "9.1"},
+            package_version="(devel)",
+            vulnerabilities=[
+                {
+                    "id": "GHSA-fixed",
+                    "affected": [
+                        {
+                            "package": {"ecosystem": "Go", "name": "example"},
+                            "ranges": [{"events": [{"fixed": "0.17.1"}]}],
+                        }
+                    ],
+                }
+            ],
+            acceptance_records=[self.acceptance_record(package_version="(devel)")],
         )
 
 
