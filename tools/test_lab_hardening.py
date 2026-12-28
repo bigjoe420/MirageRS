@@ -106,7 +106,7 @@ class LabHardeningPolicyTests(unittest.TestCase):
         allowed = set(
             "build cap_add cap_drop command cpus depends_on entrypoint "
             "environment healthcheck image mem_limit networks pids_limit profiles "
-            "read_only security_opt tmpfs volumes".split()
+            "pull_policy read_only security_opt tmpfs volumes".split()
         )
         for name, service in services.items():
             with self.subTest(service=name):
@@ -162,6 +162,14 @@ class LabHardeningPolicyTests(unittest.TestCase):
             self.assertFalse((ROOT / stray).exists(), f"stray Compose file: {stray}")
         self.assertNotRegex(COMPOSE.read_text(encoding="utf-8"), r"(?m)^include:")
         self.assert_declared_topology(config)
+        self.assertEqual(services["ollama"]["pull_policy"], "build")
+        self.assertEqual(services["pull-model"]["pull_policy"], "never")
+        self.assertNotIn("build", services["pull-model"])
+        for name in ("ollama", "pull-model"):
+            self.assertEqual(
+                services[name]["image"],
+                "miragers-ollama:snapshot-20261227T230000Z",
+            )
         for name, service in services.items():
             expected_networks = {"default"} if name == "pull-model" else {"mirage-net"}
             self.assertEqual(set(service.get("networks") or {}), expected_networks)
@@ -190,11 +198,20 @@ class LabHardeningPolicyTests(unittest.TestCase):
         self.assertEqual(
             services["artex"]["depends_on"]["artex-db"]["condition"], "service_healthy"
         )
+        self.assertEqual(services["ollama"]["pull_policy"], "build")
+        self.assertEqual(services["pull-model"]["pull_policy"], "never")
+        self.assertNotIn("build", services["pull-model"])
+        for name in ("ollama", "pull-model"):
+            self.assertEqual(
+                services[name]["image"],
+                "miragers-ollama:snapshot-20261227T230000Z",
+            )
         for name, dockerfile in (
             ("artex", "research/artex/artex.Dockerfile"),
             ("artex-seed", "tier3/Dockerfile"),
             ("attacker", "tier3/Dockerfile"),
             ("mirage", "Dockerfile"),
+            ("ollama", "images/ollama/Dockerfile"),
         ):
             self.assertEqual(services[name]["build"]["dockerfile"], dockerfile)
         self.assertTrue(

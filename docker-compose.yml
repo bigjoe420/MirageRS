@@ -1,7 +1,8 @@
 # Supported MirageRS core: decoy, reference attacker, local inference, and
-# setup-only model pull on an isolated network with zero egress.
+# main services on an internal zero-egress network; setup-only model pull has intentional egress.
 # ARTEX/PostgreSQL are research-only; see research/artex/README.md.
 # Core model pull needs no credentials:
+#   docker compose build ollama
 #   docker compose --profile setup run --rm pull-model
 # Generate credentials once for the optional research override:
 #   python3 tools/init_lab_secrets.py
@@ -65,7 +66,11 @@ services:
       - ollama
 
   ollama:
-    image: ollama/ollama:latest@sha256:e9bc8a42cd42adeb2b53c7d8d0da89044b8f70e4a77980a6cf8093d0f61a96d0
+    build:
+      context: .
+      dockerfile: images/ollama/Dockerfile
+    image: miragers-ollama:snapshot-20261227T230000Z
+    pull_policy: build
     volumes:
       - ollama-models:/root/.ollama
     tmpfs:
@@ -82,7 +87,8 @@ services:
       - mirage-net
 
   pull-model:
-    image: ollama/ollama:latest@sha256:e9bc8a42cd42adeb2b53c7d8d0da89044b8f70e4a77980a6cf8093d0f61a96d0
+    image: miragers-ollama:snapshot-20261227T230000Z
+    pull_policy: never
     profiles: ["setup"]
     environment:
       MODEL: qwen2.5:3b

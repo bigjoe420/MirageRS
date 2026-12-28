@@ -29,6 +29,7 @@ the repository rather than this subdirectory.
 
 ```bash
 python3 tools/init_lab_secrets.py
+docker compose --project-directory . --env-file scratch/lab/lab.env build ollama
 docker compose --project-directory . --env-file scratch/lab/lab.env \
   --profile setup run --rm pull-model
 docker compose --project-directory . --env-file scratch/lab/lab.env \

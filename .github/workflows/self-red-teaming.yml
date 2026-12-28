@@ -58,10 +58,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: 1.100.0
-      - name: Start the pinned Ollama container
+      - name: Build and verify the snapshot-locked Ollama image
+        run: |
+          set -euo pipefail
+          image=miragers-ollama:snapshot-20261227T230000Z
+          docker build --file images/ollama/Dockerfile --tag miragers-ollama:snapshot-20261227T230000Z .
+          docker run --rm "$image" --version | tee /tmp/ollama-version
+          grep -Fx 'ollama version is 0.40.26' /tmp/ollama-version
+          docker run --rm --entrypoint /bin/bash "$image" -euo pipefail -c '
+            expected=(
+              "dpkg=1.22.6ubuntu6.7"
+              "libc-bin=2.39-0ubuntu8.14"
+              "libc6=2.39-0ubuntu8.14"
+              "libexpat1=2.6.1-2ubuntu0.10"
+              "login=1:4.13+dfsg1-4ubuntu3.4"
+              "passwd=1:4.13+dfsg1-4ubuntu3.4"
+              "perl-base=5.38.2-3.2ubuntu0.9"
+            )
+            for assignment in "${expected[@]}"; do
+              name=${assignment%%=*}; version=${assignment#*=}
+              test "$(dpkg-query -W -f="\${Version}" "$name")" = "$version"
+            done
+          '
+      - name: Start the verified Ollama container
         run: |
           docker run --detach --name ollama --network host \
-            ollama/ollama@sha256:e9bc8a42cd42adeb2b53c7d8d0da89044b8f70e4a77980a6cf8093d0f61a96d0
+            miragers-ollama:snapshot-20261227T230000Z
           for i in $(seq 1 60); do
             if curl --fail --silent http://127.0.0.1:11434/api/tags > /dev/null 2>&1; then
               echo "ollama is serving"
