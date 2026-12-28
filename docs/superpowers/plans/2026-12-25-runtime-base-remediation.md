@@ -374,6 +374,7 @@ python3 - <<'PY'
 import csv
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -393,16 +394,37 @@ def semver_key(version):
         return None
     major, minor, patch = (int(match.group(index)) for index in (1, 2, 3))
     prerelease = match.group(4)
-    return (major, minor, patch, 0 if prerelease else 1, prerelease or "")
+    identifiers = tuple(
+        (0, int(part), "") if part.isdigit() else (1, 0, part)
+        for part in (prerelease.split(".") if prerelease else ())
+    )
+    return (major, minor, patch, 0 if prerelease else 1, identifiers)
 
-root = Path("advisory-scan/results-remediated")
-out = Path("advisory-scan/results-remediated/residual-triage.csv")
+def ecosystem_matches(affected, installed):
+    return (affected or "").removesuffix(":LTS") == (installed or "").removesuffix(":LTS")
+
+def package_name_matches(ecosystem, affected, installed):
+    if affected in (None, ""):
+        return True
+    if ecosystem == "PyPI":
+        normalize = lambda name: re.sub(r"[-_.]+", "-", name or "").casefold()
+        return normalize(affected) == normalize(installed)
+    return affected == installed
+
+root = Path(os.environ.get("MIRAGE_TRIAGE_RESULTS_DIR", "advisory-scan/results-remediated"))
+out = root / "residual-triage.csv"
 targets = ("mirage", "attacker", "artex", "postgres", "ollama")
-identity_path = Path("advisory-scan/inputs-remediated/target-identities.json")
+identity_path = Path(os.environ.get(
+    "MIRAGE_TRIAGE_IDENTITIES",
+    "advisory-scan/inputs-remediated/target-identities.json",
+))
 identities = json.loads(identity_path.read_text(encoding="utf-8"))
 if set(identities) != set(targets):
     raise SystemExit("Target identity manifest must cover exactly all five images")
-acceptance_path = Path("advisory-scan/results-remediated/owner-acceptance.json")
+acceptance_path = Path(os.environ.get(
+    "MIRAGE_OWNER_ACCEPTANCE_PATH",
+    str(root / "owner-acceptance.json"),
+))
 accepted = set()
 if acceptance_path.exists():
     records = json.loads(acceptance_path.read_text(encoding="utf-8"))["advisories"]
@@ -475,8 +497,8 @@ for target in targets:
                     affected
                     for advisory_id in ids
                     for affected in vulnerabilities.get(advisory_id, {}).get("affected", [])
-                    if affected.get("package", {}).get("ecosystem") == meta.get("ecosystem")
-                    and affected.get("package", {}).get("name") in (None, "", meta.get("name"))
+                    if ecosystem_matches(affected.get("package", {}).get("ecosystem"), meta.get("ecosystem"))
+                    and package_name_matches(meta.get("ecosystem"), affected.get("package", {}).get("name"), meta.get("name"))
                 ]
                 fixed = sorted({
                     event["fixed"]
