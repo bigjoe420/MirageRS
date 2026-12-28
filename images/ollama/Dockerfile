@@ -1,4 +1,4 @@
-FROM ollama/ollama:latest@sha256:e9bc8a42cd42adeb2b53c7d8d0da89044b8f70e4a77980a6cf8093d0f61a96d0
+FROM ollama/ollama:latest@sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
