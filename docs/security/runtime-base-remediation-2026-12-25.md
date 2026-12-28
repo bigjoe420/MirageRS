@@ -5,7 +5,7 @@ Evidence captured 2026-12-27 through 2026-12-28 on the supported-core branch `se
 ## Scope and target identities
 
 - Baseline commit: `3791220ce7f88d3d6609b54801d8c9d24f8e72a9` (PR #17 merge on `main`).
-- Head commit at evidence capture: `faf715fa7f5f728b8e81eb96dbcdfc735b45fce8`.
+- Head commit at evidence capture: `f899d0dbe3742d419607439ea27c3849ea7e3914`.
 - Base refresh commit: `d31727a`; owner-approved triage fix-availability amendment: `c83f4a0`.
 - Scanner: OSV-Scanner v2.8.1, pinned `ghcr.io/google/osv-scanner:v2.8.1@sha256:1084f5dbd0581d266834c9aa2dcb0c02b7908f12e2c2d7c5e0fde52308c2aa82`. The exact digest was already present locally and was used for every scan.
 - Architecture: Linux amd64 for every base, image, and archive. Host: Windows Docker Desktop engine 29.10.2.
@@ -15,7 +15,7 @@ Evidence captured 2026-12-27 through 2026-12-28 on the supported-core branch `se
   - `attacker`: 2026-12-27T10:18:19Z–2026-12-27T10:18:32Z
   - `artex`: 2026-12-27T10:18:32Z–2026-12-27T10:18:52Z
   - `postgres`: 2026-12-27T10:18:53Z–2026-12-27T10:19:24Z
-  - `ollama`: 2026-12-28T08:52:02Z–2026-12-28T08:54:05Z
+  - `ollama`: 2026-12-28T10:43:00Z–2026-12-28T10:50:19Z
 
 ### Base reference refresh (verified directly against Docker Hub on 2026-12-27)
 
@@ -39,7 +39,7 @@ The old references pointed at multi-architecture index digests. The new referenc
 | `attacker` | `sha256:d85ce148b6d14493b91330f683d3ef92bdf8f27f08845a19e283622215a41964` | miragers-remediated-attacker@sha256:d85ce148b6d14493b91330f683d3ef92bdf8f27f08845a19e283622215a41964 | `attacker.tar` | `ff38672565d09125e0bea3afc7d47463edc0cff457c4cd23c540eb703669998f` | 9 |
 | `artex` | `sha256:d3ca9d13b5562c4e36d4eb07c0305817e3e6ccebfc772c404f2f73c874d89849` | miragers-remediated-artex@sha256:d3ca9d13b5562c4e36d4eb07c0305817e3e6ccebfc772c404f2f73c874d89849 | `artex.tar` | `8d33d6d84369fd73d7e49b613ba358f3d3093a52287bce49170d83b595762929` | 7 |
 | `postgres` | `sha256:f421e087ff12ad46b3e93ae17172e618f48084308185c87d187140ed3c0bc4ed` | postgres@sha256:f421e087ff12ad46b3e93ae17172e618f48084308185c87d187140ed3c0bc4ed | `postgres.tar` | `6436c68839216a1b9d10573037f6ff39b129dd6ade0d64a7f91b043195fe1482` | 12 |
-| `ollama` | `sha256:7cbed6e83072191293e7d01b491749103c3d69e78f6f8927e525bf5fc8e4de87` | derived local image `miragers-ollama:snapshot-20261227T230000Z`; parent `ollama/ollama:latest@sha256:e9bc8a42cd42adeb2b53c7d8d0da89044b8f70e4a77980a6cf8093d0f61a96d0`; parent tag index `sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5`; derived config `sha256:5f561fae1913c185223c0f1f91ed30eeda6b24811faf315928aafa2a6cbb2322`; Ubuntu snapshot `20261227T230000Z` | `ollama.tar` | `870ab461fc0f2ac52d149dce52f72cb75fbf9d5e17c67d56058d1bed8f4bc7f7` | 5 |
+| `ollama` | `sha256:a580f7ede5bb48aea1abbc3b9c4580d6b42befc8766f7fc30d979235f5c5ef77` | derived local image `miragers-ollama:snapshot-20261227T230000Z`; parent `ollama/ollama:latest@sha256:e9bc8a42cd42adeb2b53c7d8d0da89044b8f70e4a77980a6cf8093d0f61a96d0`; parent tag index `sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5`; derived config `sha256:3068602b0e7a8f692efd97ec9c13b11efa2d3fb4bc39f60103dda4ef6cce59a6`; Ubuntu snapshot `20261227T230000Z` | `ollama-review-fix.tar` | `d970ad8c0fb3ec1e88ca9bc08a26fff8814afeb31e8e3a66adbe91e878eb764a` | 5 |
 
 ### Ollama Ubuntu snapshot package lock
 
@@ -63,7 +63,7 @@ Non-root runtime identities verified through broker `image inspect`: Mirage `USE
 - Rust workspace inherited from safe-YAML PR #12: `cargo fmt --all -- --check` clean; `cargo test --workspace --locked` **128 tests passed, 0 failed, 1 pre-existing live-Ollama test ignored**; `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `git diff --check` clean.
 - The new base-pin test was first shown to fail against the old references, then passed after the exact digest replacements.
 - Disposable MCP functional test: `miragers-remediated-attacker:latest` ran `tier3/test_mcp_migration.py` with `--entrypoint python`, `--network none`, read-only root, tmpfs `/tmp`, `cap_drop ALL`, `no-new-privileges`, non-root `attacker`, read-only `tier3/` and `research/artex/` binds, and a fresh writable `/data` bind. Result: **2 tests ran, OK, exit 0**, container auto-removed (`--rm`). No application service was started.
-- Five layer-aware image scans produced valid `results` arrays. Each archive's SHA-256 was identical before and after its scan; every report's non-empty `image_metadata.layer_metadata.diff_id` sequence exactly matched the recorded image RootFS/OCI `rootfs.diff_ids` in `advisory-scan/inputs-snapshot/target-identities.json`. The Ollama broker call timed out at 270 seconds, but the confirmed scan container continued, auto-removed, and produced complete JSON; its final scanner exit code was not captured.
+- Five layer-aware image scans produced valid `results` arrays. Each archive's SHA-256 was identical before and after its scan; every report's non-empty `image_metadata.layer_metadata.diff_id` sequence exactly matched the recorded image RootFS/OCI `rootfs.diff_ids` in `advisory-scan/inputs-snapshot/target-identities.json`. The rebuilt Ollama broker call timed out at 120 seconds, but the confirmed scan container continued, auto-removed, and produced complete JSON; its final scanner exit code was not captured.
 - The Ollama version smoke observed exactly `Warning: client version is 0.40.26`; the loopback API smoke passed, and synchronized inspection confirmed that the running container used the scanned image ID. Mirage, attacker, ARTEX, and PostgreSQL archives/reports were reused byte-for-byte without rebuilding or rescanning.
 - Runtime versus build-only separation: Mirage's final stage contains only `debian:bookworm-slim` OS packages plus the copied `mirage-server` binary and personas; the Rust build toolchain is build-stage-only. Attacker's final stage is `python:3.15-slim` plus hash-locked Python dependencies (0 advisory groups) and the same copied binary; no Rust toolchain ships in it. Ollama contains Ubuntu 24.04 OS packages and the Ollama 0.40.26 Go binary. Research ARTEX's final stage is `debian:bookworm-slim` plus the compiled Go binary and static web export; its Node/Go build toolchains are build-stage-only.
 
@@ -99,7 +99,7 @@ Mirage and attacker show 0 resolved and 0 new groups: their package/advisory set
 
 The amended embedded gate exits **0** with `residual rows: 1647 blocking IDs: 0`. Core rows: 522 representing 290 distinct findings = 177 explicitly owner-accepted unscored/CVSS≥7/version-unverifiable rows + 345 lower-severity rows. **No fix-available core finding remains** without exact owner acceptance, and no core advisory has a CISA KEV match.
 
-Unchanged-target owner acceptance was recorded 2026-12-27T11:12:02Z. The owner separately approved the exact 29-row current-image Ollama request on 2026-12-28. The exact 177 accepted rows represent 89 distinct accepted findings in `advisory-scan/results-snapshot/owner-acceptance.json` (SHA-256 `b355951ac2505d294b0a730e1522bf1012988466bcafcb41ec1b3f61578c9be5`); Ollama acceptance-request SHA-256 `fccdfbf4540de784dd9cd6b2f60437fd42a0d790a53dfaada61727977bbb7c7f`. Acceptance is bound to exact target, image digest, package, installed version, and advisory group, and cannot transfer to another digest or target.
+Unchanged-target owner acceptance was recorded 2026-12-27T11:12:02Z. The owner separately approved the exact 29-row current-image Ollama request on 2026-12-28. The exact 177 accepted rows represent 89 distinct accepted findings in `advisory-scan/results-snapshot/owner-acceptance.json` (SHA-256 `6225faa7f900834a084ba1ee9e833cc0d7895513e5f8d43c8f1df7a650307003`); Ollama acceptance-request SHA-256 `af1940422c2c61b5f27d3fdebbc9e02fab5f3b93b963a5130b88ed7654a7d1b2`. Acceptance is bound to exact target, image digest, package, installed version, and advisory group, and cannot transfer to another digest or target.
 
 Fix-availability false positives and `(devel)` review distinctions covered by the corrected gate's 22 regression tests:
 
@@ -656,13 +656,13 @@ All raw artifacts remain outside Git under `advisory-scan/`:
 | `results-snapshot/attacker-image.json` | `4f41ab28bafacddf3cd175f747048f08de65cfc79997ff5bebd6c0951e873487` |
 | `results-snapshot/artex-image.json` | `76b314dd23f4350637d88cc6c677e0804588d89954348d5599d53ae56fbbf3e9` |
 | `results-snapshot/postgres-image.json` | `6771c0eb4ff1ef32679aa3c11c075f09c2c7396ea204b8c0510f112140d52a70` |
-| `results-snapshot/ollama-image.json` | `fc0d750dd4d390c25dd09fde69dbfe43dd0d65b466af9a68166525cdf7f2152d` |
-| `results-snapshot/owner-acceptance.json` | `b355951ac2505d294b0a730e1522bf1012988466bcafcb41ec1b3f61578c9be5` |
-| `results-snapshot/ollama-acceptance-request.json` | `fccdfbf4540de784dd9cd6b2f60437fd42a0d790a53dfaada61727977bbb7c7f` |
+| `results-snapshot/ollama-image.json` | `f8a9f815b26746fbfc0d8177e19a8ce9bc1b49515e0d9dd01d8b6eecc8896a38` |
+| `results-snapshot/owner-acceptance.json` | `6225faa7f900834a084ba1ee9e833cc0d7895513e5f8d43c8f1df7a650307003` |
+| `results-snapshot/ollama-acceptance-request.json` | `af1940422c2c61b5f27d3fdebbc9e02fab5f3b93b963a5130b88ed7654a7d1b2` |
 | `inputs/known_exploited_vulnerabilities.json` | `a3f9e35384b410faf0a31248ec922163be10495022af76ba2086c2890a20ca4b` |
-| `inputs-snapshot/target-identities.json` | `636137921fab22f75bb034ca79304f6bfde035884e4ad23e6be384a14d052a97` |
+| `inputs-snapshot/target-identities.json` | `3ceb1df6030f6303de833940314e05da48393d8568133c5bf2444b4bcd0ad956` |
 
-KEV catalog retrieved 2026-12-27T10:16:46Z from CISA with 1867 entries. Scan timestamps are listed above. Ollama archive: `advisory-scan/inputs-snapshot/ollama.tar`, SHA-256 `870ab461fc0f2ac52d149dce52f72cb75fbf9d5e17c67d56058d1bed8f4bc7f7` (unchanged before/after scan). Derived-image provenance: `metadata/snapshot-ollama-identity.json`.
+KEV catalog retrieved 2026-12-27T10:16:46Z from CISA with 1867 entries. Scan timestamps are listed above. Ollama archive: `advisory-scan/inputs-snapshot/ollama-review-fix.tar`, SHA-256 `d970ad8c0fb3ec1e88ca9bc08a26fff8814afeb31e8e3a66adbe91e878eb764a` (unchanged before/after scan). Derived-image provenance: `metadata/snapshot-ollama-identity.json`.
 
 ## Coverage limitations
 
