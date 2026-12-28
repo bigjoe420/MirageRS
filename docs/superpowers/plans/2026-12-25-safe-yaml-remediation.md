@@ -174,7 +174,7 @@ payloads:
 From the repository root, plan this exact container argv:
 
 ```bash
-PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py cli-plan --args-json '["run","--rm","--volume","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation:/src","--workdir","/src","rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d","cargo","test","-p","mirage-core","persona::tests"]'
+PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py cli-plan --args-json '["run","--rm","--volume","mcp241-remediation:/src","--workdir","/src","rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d","cargo","test","-p","mirage-core","persona::tests"]'
 ```
 
 Run the same argv through `cli-run` with the newly confirmed plan ID as both tokens.

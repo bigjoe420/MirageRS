@@ -28,7 +28,7 @@ RUN set -euo pipefail; \
       dpkg --compare-versions "$new" gt "$old"; \
     done; \
     apt-get -o Acquire::Retries=3 install --simulate --no-install-recommends "${packages[@]}" > /tmp/apt-simulation.log; \
-    ! grep -q '^Remv ' /tmp/apt-simulation.log; \
+    if grep -q '^Remv ' /tmp/apt-simulation.log; then exit 1; fi; \
     grep '^Inst ' /tmp/apt-simulation.log | awk '{print $2}' | sort > /tmp/apt-changed; \
     printf '%s\n' "${packages[@]%%=*}" | sort > /tmp/apt-expected; \
     diff -u /tmp/apt-expected /tmp/apt-changed; \

@@ -553,7 +553,7 @@ Expected: reachable daemon and known current context. Record existing applicatio
 Generate:
 
 ```bash
-PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py build-plan --context "C:\Users\joeky\OneDrive\Documents\Kimi\Workspaces\MirageRS\runtime-base" --tag miragers-ollama:snapshot-20261227T230000Z
+PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py build-plan --context "runtime-base" --tag miragers-ollama:snapshot-20261227T230000Z
 ```
 
 Show the owner the returned plan ID, full redacted argv, context, risk, and blast radius. After explicit confirmation of that exact ID, invoke `build` with identical context/tag arguments and that ID as both `--plan-id` and `--confirm-token`. Expected: APT source, simulation, hash, and version checks all pass. Any extra package, download during `--no-download`, signature failure, or hash mismatch stops the task.
@@ -581,7 +581,7 @@ Neither run publishes ports, uses host networking/devices, mounts host paths, or
 Create `advisory-scan/inputs-snapshot/` without deleting existing partials. Use `cli-plan` with native argv equivalent to:
 
 ```json
-["image","save","--output","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\advisory-scan\\inputs-snapshot\\ollama.tar","miragers-ollama:snapshot-20261227T230000Z"]
+["image","save","--output","advisory-scan\\inputs-snapshot\\ollama.tar","miragers-ollama:snapshot-20261227T230000Z"]
 ```
 
 Show full argv, context, risk, destination, and disk impact; obtain explicit confirmation before `cli-run`. Compute the archive SHA-256 with a local Python script and verify it is nonempty. Do not overwrite any old archive.

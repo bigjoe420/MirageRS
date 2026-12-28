@@ -539,13 +539,13 @@ The override deliberately has no `networks:` key: it joins the root file's inter
 From the Docker plugin directory, run:
 
 ```bash
-PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py compose-config --project-directory "C:\Users\joeky\OneDrive\Documents\Kimi\Workspaces\MirageRS\mcp241-remediation"
+PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py compose-config --project-directory "mcp241-remediation"
 ```
 
 Expected: four core services, no ARTEX/PostgreSQL service or volume. For the research render, plan the read-only native argv:
 
 ```bash
-PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py cli-plan --args-json '["compose","--project-directory","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation","--env-file","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation\\scratch\\lab\\lab.env","-f","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation\\docker-compose.yml","-f","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation\\research\\artex\\docker-compose.yml","--profile","artex","config"]'
+PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py cli-plan --args-json '["compose","--project-directory","mcp241-remediation","--env-file","mcp241-remediation\\scratch\\lab\\lab.env","-f","mcp241-remediation\\docker-compose.yml","-f","mcp241-remediation\\research\\artex\\docker-compose.yml","--profile","artex","config"]'
 ```
 
 Run with only the plan ID (read-only) and redact any credentials in displayed output. Expected: all seven services; three research services have the `artex` profile; build contexts are repository root; seed mount is `/research/artex`; internal network remains configured. If no credential file exists, use the policy tests as the host gate and defer this render until an explicitly authorized local credential setup; never invent credentials.

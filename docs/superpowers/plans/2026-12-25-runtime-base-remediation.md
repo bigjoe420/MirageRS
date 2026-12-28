@@ -208,7 +208,7 @@ Expected: only digest lines and the new policy test/constant change.
 From the Docker plugin directory:
 
 ```bash
-PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py build-plan --context "C:\Users\joeky\OneDrive\Documents\Kimi\Workspaces\MirageRS\mcp241-remediation" --tag miragers-remediated-mirage:latest
+PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py build-plan --context "mcp241-remediation" --tag miragers-remediated-mirage:latest
 ```
 
 Present and confirm the exact returned ID, then run `build` with identical arguments and both tokens. Expected: build succeeds from the new Rust/Debian digests. Do not start the resulting container.
@@ -218,7 +218,7 @@ Present and confirm the exact returned ID, then run `build` with identical argum
 Use `build-plan` with the same context/tag arguments except tag `miragers-remediated-attacker:latest` and additional exact CLI Dockerfile selection through native argv if the structured planner does not expose `--file`:
 
 ```json
-["build","--file","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation\\tier3\\Dockerfile","--tag","miragers-remediated-attacker:latest","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation"]
+["build","--file","mcp241-remediation\\tier3\\Dockerfile","--tag","miragers-remediated-attacker:latest","mcp241-remediation"]
 ```
 
 Expected: hash-locked Python requirements install with `--require-hashes`; Rust compilation and non-root image creation succeed.
@@ -228,7 +228,7 @@ Expected: hash-locked Python requirements install with `--require-hashes`; Rust 
 Plan and confirm native argv:
 
 ```json
-["build","--file","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation\\research\\artex\\artex.Dockerfile","--tag","miragers-remediated-artex:latest","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation"]
+["build","--file","mcp241-remediation\\research\\artex\\artex.Dockerfile","--tag","miragers-remediated-artex:latest","mcp241-remediation"]
 ```
 
 Expected: source SHA verification, static export, Go build, and non-root runtime build succeed. This is not a claim that ARTEX is remediated or production-safe.

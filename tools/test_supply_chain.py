@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression checks for immutable CI and lab supply-chain inputs."""
 
+import hashlib
 import re
 from pathlib import Path
 import unittest
@@ -51,13 +52,21 @@ def assert_ollama_snapshot_policy(case, dockerfile, compose, workflow, dependabo
         "-e '/^Signed-By:/i Snapshot: no'",
         "apt-get -o Acquire::Retries=3 update --error-on=any",
         OLLAMA_SNAPSHOT_URL,
+        "if grep -q '^Remv ' /tmp/apt-simulation.log; then exit 1; fi",
+        "diff -u /tmp/apt-expected /tmp/apt-changed",
+        "awk '/^(Get|Hit):/ { if ($2 != \"https://snapshot.ubuntu.com/ubuntu/20261227T230000Z\") exit 1; count++ } END { if (!count) exit 1 }'",
         "--download-only",
         "--no-download",
-        "sha256sum -c -",
+        "echo \"${expected[$key]}  $deb\" | sha256sum -c -",
         "dpkg-query",
     ]
     for text in required_dockerfile:
         case.assertIn(text, dockerfile)
+    case.assertEqual(
+        hashlib.sha256(dockerfile.encode()).hexdigest(),
+        "f00f49768c0ababeaf66732792a83afd72fe8a73be369d1af25494e803187f20",
+        "the reviewed Ollama Dockerfile must match its exact approved bytes",
+    )
     assignments = dict(
         assignment.split("=", 1)
         for assignment in re.findall(r'"([a-z0-9][a-z0-9+.-]*=[^"]+)"', dockerfile)
@@ -69,6 +78,7 @@ def assert_ollama_snapshot_policy(case, dockerfile, compose, workflow, dependabo
         "apt-get upgrade",
         "--allow-downgrades",
         "--allow-unauthenticated",
+        "--force-yes",
         "trusted=yes",
         "allow-insecure=yes",
         "Snapshot: 20261227T230000Z",
@@ -88,6 +98,12 @@ def assert_ollama_snapshot_policy(case, dockerfile, compose, workflow, dependabo
     case.assertIn("Warning: client version is 0.40.26", workflow)
     case.assertIn("dpkg-query", workflow)
     case.assertNotIn("ollama/ollama@sha256:", workflow)
+    case.assertRegex(
+        workflow,
+        r"docker run --detach --name ollama --network host \\\n\s+"
+        + re.escape(OLLAMA_TAG)
+        + r"\n",
+    )
     case.assertIn('directory: "/images/ollama"', dependabot)
     case.assertEqual(dependabot.count('package-ecosystem: "docker"'), 4)
     case.assertGreaterEqual(research.count("docker compose"), 3)
@@ -214,14 +230,50 @@ class SupplyChainPolicyTests(unittest.TestCase):
                 "--allow-unauthenticated",
             ),
             "transaction download check removed": (0, "--no-download", ""),
+            "removal guard removed": (
+                0,
+                "if grep -q '^Remv ' /tmp/apt-simulation.log; then exit 1; fi",
+                "",
+            ),
+            "package allowlist diff removed": (
+                0,
+                "diff -u /tmp/apt-expected /tmp/apt-changed",
+                "",
+            ),
+            "snapshot source URL check removed": (
+                0,
+                "awk '/^(Get|Hit):/ { if ($2 != \"https://snapshot.ubuntu.com/ubuntu/20261227T230000Z\") exit 1; count++ } END { if (!count) exit 1 }'",
+                "",
+            ),
+            "deb hash verification removed": (
+                0,
+                'echo "${expected[$key]}  $deb" | sha256sum -c -',
+                "",
+            ),
+            "locked deb hash changed": (
+                0,
+                "50bac6c36952bc5cef45d6c1feb6d103569d823560e2668dab3d7594eb684c7b",
+                "0" * 64,
+            ),
+            "unauthenticated force enabled": (
+                0,
+                "--download-only",
+                "--download-only --force-yes",
+            ),
             "Compose bypassed": (1, OLLAMA_TAG, "ollama/ollama:latest"),
             "CI bypassed": (2, f"--tag {OLLAMA_TAG}", "--tag ollama/ollama:latest"),
+            "CI starts upstream instead of build": (
+                2,
+                "docker run --detach --name ollama --network host \\\n            " + OLLAMA_TAG,
+                "docker run --detach --name ollama --network host \\\n            ollama/ollama:latest",
+            ),
             "Dependabot removed": (3, 'directory: "/images/ollama"', ""),
             "quickstart build removed": (4, " build ollama", ""),
         }
         for label, (index, old, new) in mutations.items():
             with self.subTest(label=label):
                 changed = list(values)
+                self.assertIn(old, changed[index], "mutation must apply to the policy input")
                 changed[index] = changed[index].replace(old, new, 1)
                 with self.assertRaises(AssertionError):
                     assert_ollama_snapshot_policy(self, *changed)

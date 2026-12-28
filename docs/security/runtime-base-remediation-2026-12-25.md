@@ -5,7 +5,7 @@ Evidence captured 2026-12-27 through 2026-12-28 on the supported-core branch `se
 ## Scope and target identities
 
 - Baseline commit: `3791220ce7f88d3d6609b54801d8c9d24f8e72a9` (PR #17 merge on `main`).
-- Head commit at evidence capture: `eb7acb008823102c24dbc55572989f56cbe9a6a7`.
+- Head commit at evidence capture: `faf715fa7f5f728b8e81eb96dbcdfc735b45fce8`.
 - Base refresh commit: `d31727a`; owner-approved triage fix-availability amendment: `c83f4a0`.
 - Scanner: OSV-Scanner v2.8.1, pinned `ghcr.io/google/osv-scanner:v2.8.1@sha256:1084f5dbd0581d266834c9aa2dcb0c02b7908f12e2c2d7c5e0fde52308c2aa82`. The exact digest was already present locally and was used for every scan.
 - Architecture: Linux amd64 for every base, image, and archive. Host: Windows Docker Desktop engine 29.10.2.
@@ -662,7 +662,7 @@ All raw artifacts remain outside Git under `advisory-scan/`:
 | `inputs/known_exploited_vulnerabilities.json` | `a3f9e35384b410faf0a31248ec922163be10495022af76ba2086c2890a20ca4b` |
 | `inputs-snapshot/target-identities.json` | `636137921fab22f75bb034ca79304f6bfde035884e4ad23e6be384a14d052a97` |
 
-KEV catalog retrieved 2026-12-27T10:16:46Z from CISA with 1867 entries. Scan timestamps are listed above. Ollama archive: `C:\Users\joeky\OneDrive\Documents\Kimi\Workspaces\MirageRS\advisory-scan\inputs-snapshot\ollama.tar`, SHA-256 `870ab461fc0f2ac52d149dce52f72cb75fbf9d5e17c67d56058d1bed8f4bc7f7` (unchanged before/after scan). Derived-image provenance: `metadata/snapshot-ollama-identity.json`.
+KEV catalog retrieved 2026-12-27T10:16:46Z from CISA with 1867 entries. Scan timestamps are listed above. Ollama archive: `advisory-scan/inputs-snapshot/ollama.tar`, SHA-256 `870ab461fc0f2ac52d149dce52f72cb75fbf9d5e17c67d56058d1bed8f4bc7f7` (unchanged before/after scan). Derived-image provenance: `metadata/snapshot-ollama-identity.json`.
 
 ## Coverage limitations
 

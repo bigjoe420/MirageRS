@@ -159,6 +159,6 @@ Do not fall back to a moving archive, drop a package from the lock, broaden owne
 
 ## 7. Scope and limitations
 
-This design changes only the Ollama derived-image supply path, its Compose/CI consumers, policy tests, the corrected triage gate, and PR #18 evidence. It does not change MirageRS application behavior, personas, session state, the trusted-agent bypass, or private future product tracks.
+This design changes only the Ollama derived-image supply path, its Compose/CI consumers, policy tests, the corrected triage gate, and PR #18 evidence. It does not change MirageRS application behavior, personas, session state, the trusted-agent bypass, or unrelated future work.
 
 Only linux/amd64 is built and scanned. CPU inference is exercised by the existing benchmark; GPU-specific runtime behavior requires separate hardware verification and is not claimed. Snapshot service availability is a build-time dependency, not a runtime dependency for the isolated Ollama service.
