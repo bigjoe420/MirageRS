@@ -44,9 +44,11 @@ def assert_ollama_snapshot_policy(case, dockerfile, compose, workflow, dependabo
     )
     required_dockerfile = [
         f"FROM {OLLAMA_PARENT}",
-        "Snapshot: 20261227T230000Z",
+        f"URIs: {OLLAMA_SNAPSHOT_URL}",
+        "Snapshot: no",
         "rm -f /etc/apt/sources.list",
-        "sed -i '/^Signed-By:/i Snapshot: 20261227T230000Z'",
+        f"-e 's|^URIs: .*|URIs: {OLLAMA_SNAPSHOT_URL}|'",
+        "-e '/^Signed-By:/i Snapshot: no'",
         "apt-get -o Acquire::Retries=3 update --error-on=any",
         OLLAMA_SNAPSHOT_URL,
         "--download-only",
@@ -69,6 +71,7 @@ def assert_ollama_snapshot_policy(case, dockerfile, compose, workflow, dependabo
         "--allow-unauthenticated",
         "trusted=yes",
         "allow-insecure=yes",
+        "Snapshot: 20261227T230000Z",
         "archive.ubuntu.com",
         "security.ubuntu.com",
     ):
@@ -188,7 +191,16 @@ class SupplyChainPolicyTests(unittest.TestCase):
         ]
         mutations = {
             "legacy moving source retained": (0, "rm -f /etc/apt/sources.list", ""),
-            "snapshot removed": (0, "Snapshot: 20261227T230000Z", ""),
+            "snapshot URI rewrite removed": (
+                0,
+                f"-e 's|^URIs: .*|URIs: {OLLAMA_SNAPSHOT_URL}|'",
+                "",
+            ),
+            "snapshot transformation enabled": (
+                0,
+                "Snapshot: no",
+                "Snapshot: 20261227T230000Z",
+            ),
             "required version changed": (0, "1.22.6ubuntu6.7", "1.22.6ubuntu6.6"),
             "package omitted": (0, '"perl-base=5.38.2-3.2ubuntu0.9"', ""),
             "unrelated package added": (

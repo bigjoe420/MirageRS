@@ -5,8 +5,12 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN set -euo pipefail; \
     rm -f /etc/apt/sources.list; \
     sources=/etc/apt/sources.list.d/ubuntu.sources; \
-    sed -i '/^Signed-By:/i Snapshot: 20261227T230000Z' "$sources"; \
-    test "$(grep -c '^Snapshot: 20261227T230000Z$' "$sources")" -eq 2; \
+    sed -i \
+      -e 's|^URIs: .*|URIs: https://snapshot.ubuntu.com/ubuntu/20261227T230000Z|' \
+      -e '/^Signed-By:/i Snapshot: no' \
+      "$sources"; \
+    test "$(grep -c '^URIs: https://snapshot.ubuntu.com/ubuntu/20261227T230000Z$' "$sources")" -eq 2; \
+    test "$(grep -c '^Snapshot: no$' "$sources")" -eq 2; \
     apt-get -o Acquire::Retries=3 update --error-on=any 2>&1 | tee /tmp/apt-update.log; \
     awk '/^(Get|Hit):/ { if ($2 != "https://snapshot.ubuntu.com/ubuntu/20261227T230000Z") exit 1; count++ } END { if (!count) exit 1 }' /tmp/apt-update.log; \
     packages=( \

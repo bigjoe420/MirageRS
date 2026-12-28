@@ -211,7 +211,10 @@ def assert_ollama_snapshot_policy(case, dockerfile, compose, workflow, dependabo
     )
     required_dockerfile = [
         f"FROM {OLLAMA_PARENT}",
-        "Snapshot: 20261227T230000Z",
+        f"URIs: {OLLAMA_SNAPSHOT_URL}",
+        "Snapshot: no",
+        f"-e 's|^URIs: .*|URIs: {OLLAMA_SNAPSHOT_URL}|'",
+        "-e '/^Signed-By:/i Snapshot: no'",
         "apt-get -o Acquire::Retries=3 update --error-on=any",
         OLLAMA_SNAPSHOT_URL,
         "--download-only",
@@ -234,6 +237,7 @@ def assert_ollama_snapshot_policy(case, dockerfile, compose, workflow, dependabo
         "--allow-unauthenticated",
         "trusted=yes",
         "allow-insecure=yes",
+        "Snapshot: 20261227T230000Z",
     ):
         case.assertNotIn(forbidden, executable)
     case.assertEqual(dockerfile.count("FROM "), 1)
@@ -280,7 +284,8 @@ Add a source test:
             (ROOT / "research/artex/README.md").read_text(encoding="utf-8"),
         ]
         mutations = {
-            "snapshot removed": (0, "Snapshot: 20261227T230000Z", ""),
+            "snapshot URI rewrite removed": (0, f"-e 's|^URIs: .*|URIs: {OLLAMA_SNAPSHOT_URL}|'", ""),
+            "snapshot transformation enabled": (0, "Snapshot: no", "Snapshot: 20261227T230000Z"),
             "required version changed": (0, "1.22.6ubuntu6.7", "1.22.6ubuntu6.6"),
             "package omitted": (0, '"perl-base=5.38.2-3.2ubuntu0.9"', ""),
             "unrelated package added": (0, '"dpkg=1.22.6ubuntu6.7"', '"dpkg=1.22.6ubuntu6.7" "curl=8.0.0"'),
@@ -358,8 +363,12 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN set -euo pipefail; \
     rm -f /etc/apt/sources.list; \
     sources=/etc/apt/sources.list.d/ubuntu.sources; \
-    sed -i '/^Signed-By:/i Snapshot: 20261227T230000Z' "$sources"; \
-    test "$(grep -c '^Snapshot: 20261227T230000Z$' "$sources")" -eq 2; \
+    sed -i \
+      -e 's|^URIs: .*|URIs: https://snapshot.ubuntu.com/ubuntu/20261227T230000Z|' \
+      -e '/^Signed-By:/i Snapshot: no' \
+      "$sources"; \
+    test "$(grep -c '^URIs: https://snapshot.ubuntu.com/ubuntu/20261227T230000Z$' "$sources")" -eq 2; \
+    test "$(grep -c '^Snapshot: no$' "$sources")" -eq 2; \
     apt-get -o Acquire::Retries=3 update --error-on=any 2>&1 | tee /tmp/apt-update.log; \
     awk '/^(Get|Hit):/ { if ($2 != "https://snapshot.ubuntu.com/ubuntu/20261227T230000Z") exit 1; count++ } END { if (!count) exit 1 }' /tmp/apt-update.log; \
     packages=( \

@@ -69,7 +69,7 @@ Ubuntu's archive-signing key already present in the parent must authenticate the
 
 Add `images/ollama/Dockerfile` with the exact parent `FROM` reference. It will:
 
-1. Remove the parent's legacy `/etc/apt/sources.list`, which otherwise keeps moving `archive.ubuntu.com` and `security.ubuntu.com` indexes enabled. Add `Snapshot: 20261227T230000Z` to both existing deb822 stanzas in `/etc/apt/sources.list.d/ubuntu.sources` without changing suites, components, or signing keys.
+1. Remove the parent's comments-only legacy `/etc/apt/sources.list` so only the deb822 configuration remains. Rewrite both original moving `URIs:` entries in `/etc/apt/sources.list.d/ubuntu.sources` to `https://snapshot.ubuntu.com/ubuntu/20261227T230000Z` and set `Snapshot: no` in both stanzas, without changing suites, components, or signing keys. The direct URI is the immutable snapshot locator; `Snapshot: no` prevents this parent's APT from fetching snapshot indexes in addition to the original moving indexes, as observed when using `Snapshot: 20261227T230000Z` alone.
 2. Run `apt-get update --error-on=any` with `Acquire::Retries=3`. Fail unless every acquired Ubuntu package index comes from `https://snapshot.ubuntu.com/ubuntu/20261227T230000Z`; a partial update, another host, or an unsigned/insecure source aborts the build.
 3. Simulate installation of the seven exact `name=version` assignments with recommendations disabled.
 4. Parse the simulated transaction and fail unless every changed package is in the seven-package allowlist. New dependencies, removals, downgrades, or unrelated upgrades abort the build.
