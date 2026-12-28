@@ -4,7 +4,7 @@
 services:
   artex-db:
     profiles: ["artex"]
-    image: postgres:19-bookworm@sha256:f421e087ff12ad46b3e93ae17172e618f48084308185c87d187140ed3c0bc4ed
+    image: postgres:19-bookworm@sha256:4883da92f5782327992f60b6ce96c4f20040c73bad8486cf8c40f9ed4c0b578b
     environment:
       POSTGRES_USER: "${ARTEX_DB_USER:?run python3 tools/init_lab_secrets.py}"
       POSTGRES_PASSWORD: "${ARTEX_DB_PASSWORD:?run python3 tools/init_lab_secrets.py}"
