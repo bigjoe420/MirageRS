@@ -208,7 +208,7 @@ Expected: only digest lines and the new policy test/constant change.
 From the Docker plugin directory:
 
 ```bash
-PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py build-plan --context "C:\Users\joeky\OneDrive\Documents\Kimi\Workspaces\MirageRS\mcp241-remediation" --tag miragers-remediated-mirage:latest
+PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH" python3 scripts/docker_tool.py build-plan --context "mcp241-remediation" --tag miragers-remediated-mirage:latest
 ```
 
 Present and confirm the exact returned ID, then run `build` with identical arguments and both tokens. Expected: build succeeds from the new Rust/Debian digests. Do not start the resulting container.
@@ -218,7 +218,7 @@ Present and confirm the exact returned ID, then run `build` with identical argum
 Use `build-plan` with the same context/tag arguments except tag `miragers-remediated-attacker:latest` and additional exact CLI Dockerfile selection through native argv if the structured planner does not expose `--file`:
 
 ```json
-["build","--file","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation\\tier3\\Dockerfile","--tag","miragers-remediated-attacker:latest","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation"]
+["build","--file","mcp241-remediation\\tier3\\Dockerfile","--tag","miragers-remediated-attacker:latest","mcp241-remediation"]
 ```
 
 Expected: hash-locked Python requirements install with `--require-hashes`; Rust compilation and non-root image creation succeed.
@@ -228,7 +228,7 @@ Expected: hash-locked Python requirements install with `--require-hashes`; Rust 
 Plan and confirm native argv:
 
 ```json
-["build","--file","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation\\research\\artex\\artex.Dockerfile","--tag","miragers-remediated-artex:latest","C:\\Users\\joeky\\OneDrive\\Documents\\Kimi\\Workspaces\\MirageRS\\mcp241-remediation"]
+["build","--file","mcp241-remediation\\research\\artex\\artex.Dockerfile","--tag","miragers-remediated-artex:latest","mcp241-remediation"]
 ```
 
 Expected: source SHA verification, static export, Go build, and non-root runtime build succeed. This is not a claim that ARTEX is remediated or production-safe.
@@ -374,6 +374,8 @@ python3 - <<'PY'
 import csv
 import hashlib
 import json
+import os
+import re
 from pathlib import Path
 
 def sha256_file(path):
@@ -383,14 +385,46 @@ def sha256_file(path):
             digest.update(chunk)
     return digest.hexdigest()
 
-root = Path("advisory-scan/results-remediated")
-out = Path("advisory-scan/results-remediated/residual-triage.csv")
+def semver_key(version):
+    match = re.fullmatch(
+        r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?",
+        version or "",
+    )
+    if not match:
+        return None
+    major, minor, patch = (int(match.group(index)) for index in (1, 2, 3))
+    prerelease = match.group(4)
+    identifiers = tuple(
+        (0, int(part), "") if part.isdigit() else (1, 0, part)
+        for part in (prerelease.split(".") if prerelease else ())
+    )
+    return (major, minor, patch, 0 if prerelease else 1, identifiers)
+
+def ecosystem_matches(affected, installed):
+    return (affected or "").removesuffix(":LTS") == (installed or "").removesuffix(":LTS")
+
+def package_name_matches(ecosystem, affected, installed):
+    if affected in (None, ""):
+        return True
+    if ecosystem == "PyPI":
+        normalize = lambda name: re.sub(r"[-_.]+", "-", name or "").casefold()
+        return normalize(affected) == normalize(installed)
+    return affected == installed
+
+root = Path(os.environ.get("MIRAGE_TRIAGE_RESULTS_DIR", "advisory-scan/results-remediated"))
+out = root / "residual-triage.csv"
 targets = ("mirage", "attacker", "artex", "postgres", "ollama")
-identity_path = Path("advisory-scan/inputs-remediated/target-identities.json")
+identity_path = Path(os.environ.get(
+    "MIRAGE_TRIAGE_IDENTITIES",
+    "advisory-scan/inputs-remediated/target-identities.json",
+))
 identities = json.loads(identity_path.read_text(encoding="utf-8"))
 if set(identities) != set(targets):
     raise SystemExit("Target identity manifest must cover exactly all five images")
-acceptance_path = Path("advisory-scan/results-remediated/owner-acceptance.json")
+acceptance_path = Path(os.environ.get(
+    "MIRAGE_OWNER_ACCEPTANCE_PATH",
+    str(root / "owner-acceptance.json"),
+))
 accepted = set()
 if acceptance_path.exists():
     records = json.loads(acceptance_path.read_text(encoding="utf-8"))["advisories"]
@@ -459,15 +493,31 @@ for target in targets:
             vulnerabilities = {v["id"]: v for v in package.get("vulnerabilities", [])}
             for group in package.get("groups", []):
                 ids = group.get("ids", [])
-                fixed = sorted({
-                    event["fixed"]
+                affected_entries = [
+                    affected
                     for advisory_id in ids
                     for affected in vulnerabilities.get(advisory_id, {}).get("affected", [])
-                    if affected.get("package", {}).get("ecosystem") == meta.get("ecosystem")
+                    if ecosystem_matches(affected.get("package", {}).get("ecosystem"), meta.get("ecosystem"))
+                    and package_name_matches(meta.get("ecosystem"), affected.get("package", {}).get("name"), meta.get("name"))
+                ]
+                fixed = sorted({
+                    event["fixed"]
+                    for affected in affected_entries
                     for version_range in affected.get("ranges", [])
                     for event in version_range.get("events", [])
                     if "fixed" in event
                 })
+                unverifiable_fix_version = False
+                if fixed and meta.get("ecosystem") == "Go":
+                    installed_key = semver_key(meta.get("version"))
+                    if installed_key is not None:
+                        fixed = [
+                            version
+                            for version in fixed
+                            if semver_key(version) is None or semver_key(version) > installed_key
+                        ]
+                    else:
+                        unverifiable_fix_version = True
                 raw_severity = group.get("max_severity")
                 severity = float(raw_severity) if raw_severity else None
                 aliases = sorted({
@@ -487,9 +537,9 @@ for target in targets:
                 core = target in {"mirage", "attacker", "ollama"}
                 acceptance_key = (target, image_digest, meta.get("name", ""), meta.get("version", ""), tuple(sorted(ids)))
                 explicitly_accepted = acceptance_key in accepted
-                needs_acceptance = severity is None or severity >= 7 or bool(kev_hits)
+                needs_acceptance = severity is None or severity >= 7 or bool(kev_hits) or unverifiable_fix_version
                 disposition = "research-only; unsupported"
-                if core and fixed:
+                if core and fixed and not unverifiable_fix_version:
                     disposition = "BLOCK: compatible fix must be remediated"
                     blocking.extend(ids)
                 elif core and needs_acceptance and not explicitly_accepted:
@@ -611,3 +661,16 @@ git push -u origin HEAD
 ```
 
 Open the PR with old/new digest table, per-target scan comparisons, runtime evidence, and explicit residual risks. Request Copilot review, address actionable findings, verify the reviewed head SHA, obtain approval and green protected checks, then squash merge. Completion is not declared while any fix-available core finding or unaccepted Critical/High finding remains.
+
+---
+
+## 2026-12-27 addendum: evidence-driven fix-availability correction (owner-approved)
+
+The owner approved this correction on 2026-12-27 after review of the completed five-target OSV evidence.
+
+The original triage `fixed` computation matched only the OSV ecosystem and ignored installed versions, producing nine false `compatible fix must be remediated` blocks:
+
+- Mirage `zlib 1:1.2.13.dfsg-1+deb12u1` (`DEBIAN-CVE-2023-45853`, CVSS 9.8): the listed fixed version `1.1-8+deb12u1` belongs to `minizip`; `zlib` has no fixed version in Debian:12. Mirage `gnutls28 3.7.9-2+deb12u7` (`DEBIAN-CVE-2011-3389`, unscored): listed fixes belong to `lighttpd`, `nss`, `curl`, `bouncycastle`, and `erlang`; `gnutls28` has no fixed version in Debian:12, 13, or 14.
+- Ollama `github.com/ollama/ollama` `(devel)`: OSV cannot compare `(devel)` and matched seven historical Go advisories with fixed versions `0.1.29`–`0.17.1`. The exact scanned binary contains the strings `0.40.26`, `release`, and `go1.26.12`; upstream `v0.40.26` is the latest release (published 2026-12-24), so every listed fix predates the installed version.
+
+Amended behavior: fixed versions count only when ecosystem and package name match (missing package names remain conservative); Go installed versions at or above every fixed version are not fix-available; unparseable Go installed versions require exact owner acceptance instead of a false fix block. Genuine same-package fixes newer than the installed version still hard-block and cannot be overridden by acceptance. Regression coverage: 16 tests in `tools/test_runtime_triage_plan.py`, including cross-package non-fix, same-package newer fix, Go already-fixed, prerelease ordering, unparseable-version acceptance, and acceptance-cannot-override-genuine-fix.
