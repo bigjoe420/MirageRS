@@ -6,6 +6,7 @@ version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
+    open-pull-requests-limit: 1
     schedule:
       interval: "weekly"
     groups:
@@ -15,6 +16,7 @@ updates:
 
   - package-ecosystem: "cargo"
     directory: "/"
+    open-pull-requests-limit: 1
     schedule:
       interval: "weekly"
     groups:
@@ -24,35 +26,70 @@ updates:
 
   - package-ecosystem: "docker"
     directory: "/"
+    open-pull-requests-limit: 1
     schedule:
       interval: "weekly"
+    groups:
+      docker:
+        patterns:
+          - "*"
 
   - package-ecosystem: "docker"
     directory: "/tier3"
+    open-pull-requests-limit: 1
     schedule:
       interval: "weekly"
+    groups:
+      docker:
+        patterns:
+          - "*"
 
   - package-ecosystem: "docker"
     directory: "/images/ollama"
+    open-pull-requests-limit: 1
     schedule:
       interval: "weekly"
+    groups:
+      docker:
+        patterns:
+          - "*"
 
   - package-ecosystem: "docker-compose"
     directory: "/"
+    open-pull-requests-limit: 1
     schedule:
       interval: "weekly"
+    groups:
+      compose:
+        patterns:
+          - "*"
 
   - package-ecosystem: "pip"
     directory: "/tier3"
+    open-pull-requests-limit: 1
     schedule:
       interval: "weekly"
+    groups:
+      python-deps:
+        patterns:
+          - "*"
 
   - package-ecosystem: "docker"
     directory: "/research/artex"
+    open-pull-requests-limit: 1
     schedule:
       interval: "weekly"
+    groups:
+      docker:
+        patterns:
+          - "*"
 
   - package-ecosystem: "docker-compose"
     directory: "/research/artex"
+    open-pull-requests-limit: 1
     schedule:
       interval: "weekly"
+    groups:
+      compose:
+        patterns:
+          - "*"
