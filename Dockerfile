@@ -5,7 +5,7 @@
 # interrupted or repeated builds incremental; the binary is copied out
 # of the mount inside the same RUN because cache mounts do not persist
 # into image layers.
-FROM rust:1-bookworm@sha256:0a933300da219c824fb1c34a4ffef9a6579eaab7ddbf175c3f8db68ddab345c6 AS build
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
