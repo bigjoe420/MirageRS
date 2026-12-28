@@ -21,7 +21,7 @@
 # (http://ollama:11434) are its only reachable peers.
 
 # ---- source fetch: pinned tag + SHA verification -------------------------
-FROM debian:bookworm-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b AS src
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS src
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
@@ -51,7 +51,7 @@ WORKDIR /src
 RUN CGO_ENABLED=0 go build -tags embedui -o /out/artex ./cmd/artex
 
 # ---- runtime --------------------------------------------------------------
-FROM debian:bookworm-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl tzdata \
     && rm -rf /var/lib/apt/lists/*
