@@ -249,7 +249,7 @@ def assert_ollama_snapshot_policy(case, dockerfile, compose, workflow, dependabo
     case.assertIn("docker compose build ollama", compose)
     case.assertNotIn("ollama/ollama:latest@sha256:", compose)
     case.assertIn(f"--tag {OLLAMA_TAG}", workflow)
-    case.assertIn("ollama version is 0.40.26", workflow)
+    case.assertIn("Warning: client version is 0.40.26", workflow)
     case.assertIn("dpkg-query", workflow)
     case.assertNotIn("ollama/ollama@sha256:", workflow)
     case.assertIn('directory: "/images/ollama"', dependabot)
@@ -451,7 +451,7 @@ Replace the workflow's Ollama startup step with:
           image=miragers-ollama:snapshot-20261227T230000Z
           docker build --file images/ollama/Dockerfile --tag "$image" .
           docker run --rm "$image" --version | tee /tmp/ollama-version
-          grep -Fx 'ollama version is 0.40.26' /tmp/ollama-version
+          grep -Fx 'Warning: client version is 0.40.26' /tmp/ollama-version
           docker run --rm --entrypoint /bin/bash "$image" -euo pipefail -c '
             expected=(
               "dpkg=1.22.6ubuntu6.7"
@@ -568,7 +568,7 @@ Generate and confirm a separate version-smoke `cli-plan` using exactly:
 ["run","--rm","--name","miragers-ollama-version-smoke-20261227","--network","none","--read-only","--tmpfs","/tmp:rw,noexec,nosuid,size=16m","miragers-ollama:snapshot-20261227T230000Z","--version"]
 ```
 
-Expected: `ollama version is 0.40.26` and automatic container removal. Generate and confirm another isolated startup/API plan using exactly:
+Expected: `Warning: client version is 0.40.26` and automatic container removal. Generate and confirm another isolated startup/API plan using exactly:
 
 ```json
 ["run","--rm","--name","miragers-ollama-api-smoke-20261227","--network","none","--read-only","--tmpfs","/tmp:rw,noexec,nosuid,size=64m","--tmpfs","/root/.ollama:rw,noexec,nosuid,size=64m","--entrypoint","/bin/bash","miragers-ollama:snapshot-20261227T230000Z","-ec","ollama serve >/tmp/ollama.log 2>&1 & pid=$!; trap 'kill $pid 2>/dev/null || true' EXIT; for i in {1..30}; do if ollama list >/tmp/models.txt 2>/dev/null; then cat /tmp/models.txt; exit 0; fi; sleep 1; done; cat /tmp/ollama.log; exit 1"]

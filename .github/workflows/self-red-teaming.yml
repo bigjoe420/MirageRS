@@ -64,7 +64,7 @@ jobs:
           image=miragers-ollama:snapshot-20261227T230000Z
           docker build --file images/ollama/Dockerfile --tag miragers-ollama:snapshot-20261227T230000Z .
           docker run --rm "$image" --version | tee /tmp/ollama-version
-          grep -Fx 'ollama version is 0.40.26' /tmp/ollama-version
+          grep -Fx 'Warning: client version is 0.40.26' /tmp/ollama-version
           docker run --rm --entrypoint /bin/bash "$image" -euo pipefail -c '
             expected=(
               "dpkg=1.22.6ubuntu6.7"

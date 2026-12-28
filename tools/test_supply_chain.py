@@ -85,7 +85,7 @@ def assert_ollama_snapshot_policy(case, dockerfile, compose, workflow, dependabo
     case.assertIn("docker compose build ollama", compose)
     case.assertNotIn("ollama/ollama:latest@sha256:", compose)
     case.assertIn(f"--tag {OLLAMA_TAG}", workflow)
-    case.assertIn("ollama version is 0.40.26", workflow)
+    case.assertIn("Warning: client version is 0.40.26", workflow)
     case.assertIn("dpkg-query", workflow)
     case.assertNotIn("ollama/ollama@sha256:", workflow)
     case.assertIn('directory: "/images/ollama"', dependabot)
