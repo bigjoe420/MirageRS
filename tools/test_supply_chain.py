@@ -45,6 +45,7 @@ def assert_ollama_snapshot_policy(case, dockerfile, compose, workflow, dependabo
     required_dockerfile = [
         f"FROM {OLLAMA_PARENT}",
         "Snapshot: 20261227T230000Z",
+        "rm -f /etc/apt/sources.list",
         "sed -i '/^Signed-By:/i Snapshot: 20261227T230000Z'",
         "apt-get -o Acquire::Retries=3 update --error-on=any",
         OLLAMA_SNAPSHOT_URL,
@@ -186,6 +187,7 @@ class SupplyChainPolicyTests(unittest.TestCase):
             (ROOT / "research/artex/README.md").read_text(encoding="utf-8"),
         ]
         mutations = {
+            "legacy moving source retained": (0, "rm -f /etc/apt/sources.list", ""),
             "snapshot removed": (0, "Snapshot: 20261227T230000Z", ""),
             "required version changed": (0, "1.22.6ubuntu6.7", "1.22.6ubuntu6.6"),
             "package omitted": (0, '"perl-base=5.38.2-3.2ubuntu0.9"', ""),

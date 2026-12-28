@@ -3,6 +3,7 @@ FROM ollama/ollama:latest@sha256:e9bc8a42cd42adeb2b53c7d8d0da89044b8f70e4a77980a
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN set -euo pipefail; \
+    rm -f /etc/apt/sources.list; \
     sources=/etc/apt/sources.list.d/ubuntu.sources; \
     sed -i '/^Signed-By:/i Snapshot: 20261227T230000Z' "$sources"; \
     test "$(grep -c '^Snapshot: 20261227T230000Z$' "$sources")" -eq 2; \
