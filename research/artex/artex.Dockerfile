@@ -35,7 +35,7 @@ RUN git clone --depth 1 --branch "${ARTEX_TAG}" "${ARTEX_REPO}" /src \
     || { echo "ARTEX SHA mismatch: expected ${ARTEX_SHA}" >&2; exit 1; }
 
 # ---- web UI: Next.js static export --------------------------------------
-FROM node:26-bookworm-slim@sha256:4efb752c7d33702f7c9411ee09342c53b41dacc97fa06620593b20c33521bc7c AS web
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS web
 COPY --from=src /src /src
 WORKDIR /src/web
 # The package's `prepare` script installs git hooks via husky, which has no
