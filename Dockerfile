@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     CARGO_TARGET_DIR=/build-target cargo build --workspace --release && \
     cp /build-target/release/mirage-server /usr/local/bin/mirage-server
 
-FROM debian:bookworm-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN useradd --create-home mirage && \
     mkdir -p /data && chown mirage:mirage /data
 COPY --from=build /usr/local/bin/mirage-server /usr/local/bin/mirage-server
