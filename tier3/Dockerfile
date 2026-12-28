@@ -8,7 +8,7 @@
 # and the MIT-licensed MCP SDK plus its transitive dependencies install
 # only from a hash-locked requirements file. Runtime egress stays at zero:
 # the only network target is the ollama service on the internal network.
-FROM rust:1-bookworm@sha256:0a933300da219c824fb1c34a4ffef9a6579eaab7ddbf175c3f8db68ddab345c6 AS build
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
