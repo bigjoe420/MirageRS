@@ -69,6 +69,37 @@ def die(code, msg):
     sys.exit(code)
 
 
+class ResponseLimitError(ValueError):
+    """ARTEX returned a body that exceeds or violates its length contract."""
+
+
+HEALTH_BODY_LIMIT = 64 * 1024
+ERROR_BODY_LIMIT = 64 * 1024
+JSON_BODY_LIMIT = 4 * 1024 * 1024
+
+
+def read_bounded_response(response, limit):
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("response byte limit must be a non-negative integer")
+    declared = response.headers.get("Content-Length")
+    expected = None
+    if declared is not None:
+        declared = declared.strip()
+        if not declared.isascii() or not declared.isdigit():
+            raise ResponseLimitError("malformed Content-Length")
+        expected = int(declared)
+        if expected > limit:
+            raise ResponseLimitError(f"declared body exceeds {limit} bytes")
+    raw = response.read(limit + 1)
+    if len(raw) > limit:
+        raise ResponseLimitError(f"body exceeds {limit} bytes")
+    if expected is not None and len(raw) != expected:
+        raise ResponseLimitError(
+            f"truncated body: declared {expected} bytes, received {len(raw)}"
+        )
+    return raw
+
+
 def api(method, path, body=None, token=None, timeout=30):
     url = ARTEX_URL + path
     data = json.dumps(body).encode() if body is not None else None
@@ -78,10 +109,11 @@ def api(method, path, body=None, token=None, timeout=30):
         req.add_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+            limit = HEALTH_BODY_LIMIT if path == "/api/health" else JSON_BODY_LIMIT
+            raw = read_bounded_response(resp, limit)
             return resp.status, json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
-        raw = e.read()
+        raw = read_bounded_response(e, ERROR_BODY_LIMIT)
         try:
             detail = json.loads(raw)
         except Exception:
@@ -97,6 +129,8 @@ def wait_for_artex():
             if status == 200:
                 log("ARTEX health check passed")
                 return
+        except ResponseLimitError:
+            raise
         except Exception:
             pass
         time.sleep(3)
