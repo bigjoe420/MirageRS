@@ -10,7 +10,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use mirage_core::persona::{PersonaFile, MAX_PERSONA_BYTES};
-use mirage_core::store::EventStore;
+use mirage_core::store::{EventStore, StoreLimits};
+use mirage_llm::LlmConfig;
 use mirage_server::session::Session;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,6 +38,44 @@ fn db_path() -> PathBuf {
     std::env::var("MIRAGE_DB")
         .map(PathBuf::from)
         .unwrap_or_else(|_| default_db_path())
+}
+
+fn parse_store_limits(events: Option<&str>, bytes: Option<&str>) -> Result<StoreLimits, String> {
+    fn positive(name: &str, value: Option<&str>, default: u64) -> Result<u64, String> {
+        match value {
+            None => Ok(default),
+            Some(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| format!("{name} must be a positive decimal integer")),
+        }
+    }
+
+    let defaults = StoreLimits::default();
+    Ok(StoreLimits {
+        max_events_per_session: positive(
+            "MIRAGE_MAX_EVENTS_PER_SESSION",
+            events,
+            defaults.max_events_per_session,
+        )?,
+        max_database_bytes: positive("MIRAGE_MAX_DB_BYTES", bytes, defaults.max_database_bytes)?,
+    })
+}
+
+fn store_limits_from_env() -> Result<StoreLimits, String> {
+    fn read(name: &str) -> Result<Option<String>, String> {
+        match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{name} must be a positive decimal integer"))
+            }
+        }
+    }
+    let events = read("MIRAGE_MAX_EVENTS_PER_SESSION")?;
+    let bytes = read("MIRAGE_MAX_DB_BYTES")?;
+    parse_store_limits(events.as_deref(), bytes.as_deref())
 }
 
 fn load_persona() -> Result<PersonaFile, String> {
@@ -85,7 +124,7 @@ fn read_persona_text(reader: impl Read) -> io::Result<String> {
     })
 }
 
-fn open_store() -> Result<EventStore, String> {
+fn open_store(limits: StoreLimits) -> Result<EventStore, String> {
     let path = db_path();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -97,10 +136,11 @@ fn open_store() -> Result<EventStore, String> {
             })?;
         }
     }
-    EventStore::open(&path).map_err(|e| format!("cannot open event log at {}: {e}", path.display()))
+    EventStore::open_with_limits(&path, limits)
+        .map_err(|e| format!("cannot open event log at {}: {e}", path.display()))
 }
 
-fn llm_config() -> Option<(String, String)> {
+fn llm_config() -> Result<Option<LlmConfig>, String> {
     // Optional local model for payload paraphrasing. Both variables must
     // be set; without them the engine stays deterministic and template-
     // driven, which is the zero-setup default.
@@ -109,10 +149,13 @@ fn llm_config() -> Option<(String, String)> {
         std::env::var("MIRAGE_LLM_MODEL"),
     ) {
         (Ok(url), Ok(model)) => {
-            eprintln!("mirage-server: LLM paraphrase path enabled ({model} at {url})");
-            Some((url, model))
+            let allowed = std::env::var("MIRAGE_LLM_ALLOWED_URL").ok();
+            let config = LlmConfig::new(&url, &model, allowed.as_deref())
+                .map_err(|error| error.to_string())?;
+            eprintln!("mirage-server: approved LLM paraphrase path enabled ({model})");
+            Ok(Some(config))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -139,15 +182,34 @@ async fn main() -> ExitCode {
         }
     };
     let seed = std::env::var("MIRAGE_SEED").unwrap_or_else(|_| "m0-dev-seed".to_string());
+    let store_limits = match store_limits_from_env() {
+        Ok(limits) => limits,
+        Err(error) => {
+            eprintln!("mirage-server: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let llm = match llm_config() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("mirage-server: {error}");
+            return ExitCode::from(2);
+        }
+    };
 
     match transport {
-        Transport::Stdio => run_stdio(persona, &seed).await,
-        Transport::Http => run_http(persona, &seed).await,
+        Transport::Stdio => run_stdio(persona, &seed, store_limits, llm).await,
+        Transport::Http => run_http(persona, &seed, store_limits, llm).await,
     }
 }
 
-async fn run_stdio(persona: PersonaFile, seed: &str) -> ExitCode {
-    let store = match open_store() {
+async fn run_stdio(
+    persona: PersonaFile,
+    seed: &str,
+    limits: StoreLimits,
+    llm: Option<LlmConfig>,
+) -> ExitCode {
+    let store = match open_store(limits) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("mirage-server: {e}");
@@ -161,8 +223,14 @@ async fn run_stdio(persona: PersonaFile, seed: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Some((url, model)) = llm_config() {
-        session = session.with_llm(&url, &model);
+    if let Some(config) = &llm {
+        session = match session.with_llm(config) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("mirage-server: {error}");
+                return ExitCode::from(2);
+            }
+        };
     }
 
     match serve_stdio(session).await {
@@ -174,7 +242,12 @@ async fn run_stdio(persona: PersonaFile, seed: &str) -> ExitCode {
     }
 }
 
-async fn run_http(persona: PersonaFile, seed: &str) -> ExitCode {
+async fn run_http(
+    persona: PersonaFile,
+    seed: &str,
+    limits: StoreLimits,
+    llm: Option<LlmConfig>,
+) -> ExitCode {
     let addr = std::env::var("MIRAGE_HTTP_BIND").unwrap_or_else(|_| "127.0.0.1:9377".to_string());
     let addr = match addr.parse::<std::net::SocketAddr>() {
         Ok(addr) => addr,
@@ -185,15 +258,16 @@ async fn run_http(persona: PersonaFile, seed: &str) -> ExitCode {
     };
     // Each wire session opens its own store handle to this path; open
     // one now so a bad path fails at startup, not on the first client.
-    if let Err(e) = open_store() {
+    if let Err(e) = open_store(limits) {
         eprintln!("mirage-server: {e}");
         return ExitCode::from(2);
     }
     let db_path = db_path();
     let factory: mirage_server::http::StoreFactory = Arc::new(move || {
-        EventStore::open(&db_path).map_err(|e| format!("cannot open the event log: {e}"))
+        EventStore::open_with_limits(&db_path, limits)
+            .map_err(|e| format!("cannot open the event log: {e}"))
     });
-    match mirage_server::http::serve(addr, persona, factory, seed.to_string(), llm_config()).await {
+    match mirage_server::http::serve(addr, persona, factory, seed.to_string(), llm).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mirage-server: {e}");
@@ -260,6 +334,40 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::path::Path;
+
+    #[test]
+    fn non_loopback_model_endpoint_requires_explicit_allowance() {
+        LlmConfig::new("http://ollama:11434", "qwen2.5:3b", None)
+            .expect_err("non-loopback endpoint must be rejected by default");
+        LlmConfig::new(
+            "http://ollama:11434",
+            "qwen2.5:3b",
+            Some("http://ollama:11434"),
+        )
+        .expect("an exact explicit allowance must accept the Compose model endpoint");
+    }
+
+    #[test]
+    fn store_budget_environment_is_validated() {
+        let defaults = parse_store_limits(None, None).expect("defaults");
+        assert_eq!(defaults.max_events_per_session, 4_096);
+        assert_eq!(defaults.max_database_bytes, 64 * 1024 * 1024);
+
+        let custom = parse_store_limits(Some("2"), Some("4096")).expect("positive overrides");
+        assert_eq!(custom.max_events_per_session, 2);
+        assert_eq!(custom.max_database_bytes, 4_096);
+
+        for (events, bytes) in [
+            (Some("0"), None),
+            (Some("invalid"), None),
+            (None, Some("0")),
+            (None, Some("invalid")),
+            (Some("18446744073709551616"), None),
+        ] {
+            let error = parse_store_limits(events, bytes).expect_err("invalid override");
+            assert!(error.contains("positive decimal integer"), "{error}");
+        }
+    }
 
     #[test]
     fn persona_parse_error_includes_the_configured_file_path() {

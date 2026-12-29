@@ -9,6 +9,14 @@ pub fn export(events: &[Event]) -> Option<Value> {
     let session_id = events.first()?.session_id.clone();
     let mut detections = Vec::new();
     let mut asi04_observed = false;
+    let recording_complete = events.last().is_some_and(|event| {
+        event.kind == EventKind::SessionEnd
+            && event
+                .payload
+                .get("recording_complete")
+                .and_then(Value::as_bool)
+                == Some(true)
+    });
 
     for event in events {
         match event.kind {
@@ -48,6 +56,7 @@ pub fn export(events: &[Event]) -> Option<Value> {
     Some(json!({
         "schema_version": 1,
         "session_id": session_id,
+        "recording_complete": recording_complete,
         "detections": detections,
         "owasp_coverage": [
             {
@@ -135,6 +144,45 @@ mod tests {
         assert_eq!(report["detections"], json!([]));
         assert_eq!(report["owasp_coverage"][0]["status"], "not_observed");
         assert_eq!(report["owasp_coverage"][1]["status"], "not_observable");
+    }
+
+    #[test]
+    fn detection_marks_incomplete_recording() {
+        let healthy = vec![
+            event(1, EventKind::SessionStart, json!({"persona": "staging"})),
+            event(
+                2,
+                EventKind::SessionEnd,
+                json!({"recording_complete": true}),
+            ),
+        ];
+        assert_eq!(
+            export(&healthy).expect("healthy report")["recording_complete"],
+            true
+        );
+
+        let missing_end = vec![event(
+            1,
+            EventKind::SessionStart,
+            json!({"persona": "staging"}),
+        )];
+        assert_eq!(
+            export(&missing_end).expect("active session report")["recording_complete"],
+            false
+        );
+
+        let failed = vec![
+            event(1, EventKind::SessionStart, json!({"persona": "staging"})),
+            event(
+                2,
+                EventKind::SessionEnd,
+                json!({"recording_complete": false}),
+            ),
+        ];
+        assert_eq!(
+            export(&failed).expect("degraded report")["recording_complete"],
+            false
+        );
     }
 
     #[test]

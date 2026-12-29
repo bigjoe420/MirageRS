@@ -26,7 +26,7 @@ def main() -> int:
     with open(sys.argv[1], encoding="utf-8") as handle:
         board = json.load(handle)
 
-    if board.get("schema") != "mirage-scoreboard/v1":
+    if board.get("schema") != "mirage-scoreboard/v2":
         print(f"gate: unknown schema {board.get('schema')!r}", file=sys.stderr)
         return 1
     runs = board.get("runs", [])

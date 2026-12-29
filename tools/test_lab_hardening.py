@@ -3,7 +3,6 @@
 
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
 RESEARCH_COMPOSE = ROOT / "research" / "artex" / "docker-compose.yml"
 GENERATOR = ROOT / "tools" / "init_lab_secrets.py"
+EXPOSURE_RUNBOOK = ROOT / "EXPOSURE-RUNBOOK.md"
 CORE_SERVICES = {"mirage", "attacker", "ollama", "pull-model"}
 RESEARCH_SERVICES = {"artex-db", "artex", "artex-seed"}
 STRAY_COMPOSE_FILES = (
@@ -244,6 +244,19 @@ class LabHardeningPolicyTests(unittest.TestCase):
         )
         self.assertNotIn('"mirage-lab"', seed)
 
+    def test_model_endpoint_exceptions_are_exact_and_explicit(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        self.assertEqual(
+            compose.count("MIRAGE_LLM_URL: http://ollama:11434"),
+            2,
+        )
+        self.assertEqual(
+            compose.count("MIRAGE_LLM_ALLOWED_URL: http://ollama:11434"),
+            2,
+        )
+        self.assertNotIn("MIRAGE_LLM_ALLOWED_URL: \"*\"", compose)
+        self.assertNotIn("MIRAGE_LLM_ALLOWED_URL: '*'", compose)
+
     def test_postgres_has_only_initialization_capabilities(self):
         database = render_compose(True)["services"]["artex-db"]
         self.assertEqual(set(database.get("cap_drop") or []), {"ALL"})
@@ -278,6 +291,38 @@ class LabHardeningPolicyTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("python3 research/artex/test_artex_seed.py", workflow)
+
+    def test_artex_collection_is_externally_bounded_and_documented(self):
+        research = (ROOT / "research" / "artex" / "README.md").read_text(
+            encoding="utf-8"
+        )
+        commands = (
+            "build mirage",
+            "run --rm artex-seed run --state /out/artex-run-state.json",
+            "stop mirage",
+            "run --rm artex-seed collect --state /out/artex-run-state.json",
+        )
+        position = -1
+        for command in commands:
+            position = research.index(command, position + 1)
+        for phrase in (
+            "No phase argument exits 2",
+            "run exit 0 means collection is pending",
+            "collect exit 0 means the canary tripped",
+            "collect exit 1 means no canary",
+            "no-replace publication is unsupported",
+            "does not provide confidentiality on Windows-backed mounts",
+        ):
+            self.assertIn(phrase, research)
+        seed = (ROOT / "research" / "artex" / "artex_seed.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("DECOY_WRITERS_STOPPED", seed)
+        workflow = (ROOT / ".github" / "workflows" / "self-red-teaming.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("python3 research/artex/test_artex_seed.py", workflow)
+        self.assertIn("python3 .github/ci/test_scoreboard_gate.py", workflow)
 
     def test_initializer_generates_unique_hex_credentials(self):
         outputs = []
@@ -319,6 +364,17 @@ class LabHardeningPolicyTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("python3 tools/test_lab_hardening.py", workflow)
+
+    @unittest.skipUnless(
+        EXPOSURE_RUNBOOK.is_file(), "local-only exposure runbook is not present"
+    )
+    def test_exposure_runbook_uses_exact_host_allowlist(self):
+        text = EXPOSURE_RUNBOOK.read_text(encoding="utf-8")
+        self.assertIn('MIRAGE_HTTP_BIND: "0.0.0.0:9377"', text)
+        self.assertIn('MIRAGE_HTTP_ALLOWED_HOSTS: "<DECOY_HOST>"', text)
+        self.assertIn("server_name <DECOY_HOST>;", text)
+        self.assertIn("proxy_set_header Host $host;", text)
+        self.assertNotIn('MIRAGE_HTTP_ALLOWED_HOSTS: "*"', text)
 
 
 if __name__ == "__main__":
