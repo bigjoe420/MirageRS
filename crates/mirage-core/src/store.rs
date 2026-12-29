@@ -136,6 +136,13 @@ CREATE TABLE IF NOT EXISTS facts (
     seeded         INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (persona_id, key)
 );
+
+CREATE TABLE IF NOT EXISTS store_identity (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    store_id TEXT NOT NULL CHECK (length(store_id) = 32)
+);
+INSERT OR IGNORE INTO store_identity (singleton, store_id)
+VALUES (1, lower(hex(randomblob(16))));
 ";
 
 /// Append-only event log backed by SQLite.
@@ -185,6 +192,16 @@ impl EventStore {
         conn.pragma_update(None, "max_page_count", max_pages)
             .map_err(sqlite_err)?;
         Ok(EventStore { conn, limits })
+    }
+
+    pub fn store_identity(&self) -> Result<String, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT store_id FROM store_identity WHERE singleton = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(sqlite_err)
     }
 
     /// Append one event to a session. The store assigns the next
@@ -543,6 +560,51 @@ fn sqlite_write_err(error: rusqlite::Error, limit_bytes: u64) -> StoreError {
 mod tests {
     use super::*;
     use crate::EventKind;
+
+    #[test]
+    fn store_identity_is_created_and_stable_across_reopen_and_writes() {
+        let path =
+            std::env::temp_dir().join(format!("mirage-store-identity-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = EventStore::open(&path).expect("create store");
+        let identity = store.store_identity().expect("identity");
+        assert_eq!(identity.len(), 32);
+        assert!(identity
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        store
+            .append("s", EventKind::SessionStart, serde_json::json!({}))
+            .expect("append");
+        drop(store);
+        let store = EventStore::open(&path).expect("reopen");
+        assert_eq!(store.store_identity().expect("identity"), identity);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn store_identity_migrates_an_existing_database() {
+        let path = std::env::temp_dir().join(format!(
+            "mirage-store-identity-migration-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let connection = rusqlite::Connection::open(&path).expect("old database");
+        connection
+            .execute_batch(
+                "CREATE TABLE events (
+                session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                schema_version INTEGER NOT NULL, kind TEXT NOT NULL,
+                canonical BLOB NOT NULL, checksum TEXT NOT NULL,
+                PRIMARY KEY (session_id, seq));",
+            )
+            .expect("old schema");
+        drop(connection);
+        let store = EventStore::open(&path).expect("migrate");
+        assert_eq!(store.store_identity().expect("identity").len(), 32);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn append_and_read_back_round_trip() {
