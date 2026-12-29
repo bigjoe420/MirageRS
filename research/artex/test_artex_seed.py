@@ -2,6 +2,7 @@
 """Synthetic regressions for bounded ARTEX HTTP response handling."""
 
 import importlib.util
+import http.client
 from pathlib import Path
 import threading
 import unittest
@@ -83,7 +84,7 @@ class BoundedResponseTests(unittest.TestCase):
         thread.join(2)
 
     def test_malformed_and_negative_lengths_fail(self):
-        for declared in ("-1", "not-a-number"):
+        for declared in ("-1", "+2", "not-a-number"):
             with self.subTest(declared=declared):
                 server, thread = self.serve(b"{}", declared=declared)
                 with self.assertRaises(artex_seed.ResponseLimitError):
@@ -106,6 +107,24 @@ class BoundedResponseTests(unittest.TestCase):
                 artex_seed.ResponseLimitError, "invalid response length"
             ):
                 artex_seed.api("GET", "/api/health")
+
+    def test_transport_conflicting_length_exception_is_a_limit_error(self):
+        with mock.patch.object(
+            artex_seed._OPENER,
+            "open",
+            side_effect=http.client.HTTPException("conflicting Content-Length"),
+        ):
+            with self.assertRaisesRegex(
+                artex_seed.ResponseLimitError, "invalid response length"
+            ):
+                artex_seed.api("GET", "/api/health")
+
+    def test_unrelated_transport_exception_remains_retryable(self):
+        failure = http.client.HTTPException("remote disconnected")
+        with mock.patch.object(artex_seed._OPENER, "open", side_effect=failure):
+            with self.assertRaises(http.client.HTTPException) as caught:
+                artex_seed.api("GET", "/api/health")
+        self.assertIs(caught.exception, failure)
 
     def test_conflicting_declared_lengths_fail_before_reading(self):
         response = mock.Mock()

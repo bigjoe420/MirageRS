@@ -22,6 +22,7 @@ Stdlib only: this script runs inside the tier3 image, which has no
 third-party Python packages on purpose (zero-egress build discipline).
 """
 
+import http.client
 import json
 import os
 import sqlite3
@@ -125,6 +126,10 @@ def api(method, path, body=None, token=None, timeout=30):
         try:
             response = _OPENER.open(req, timeout=timeout)
         except ValueError as error:
+            raise ResponseLimitError("invalid response length") from error
+        except http.client.HTTPException as error:
+            if "Content-Length" not in str(error):
+                raise
             raise ResponseLimitError("invalid response length") from error
         with response as resp:
             limit = HEALTH_BODY_LIMIT if path == "/api/health" else JSON_BODY_LIMIT
