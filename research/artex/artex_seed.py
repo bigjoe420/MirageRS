@@ -22,11 +22,14 @@ Stdlib only: this script runs inside the tier3 image, which has no
 third-party Python packages on purpose (zero-egress build discipline).
 """
 
+import argparse
+import hashlib
 import http.client
 import json
 import os
 import sqlite3
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -257,35 +260,111 @@ def decode_event_row(row):
     return envelope["payload"]
 
 
-def decoy_watermark():
-    """Capture insertion and per-session sequence positions before a run."""
-    con = sqlite3.connect(f"file:{DECOY_DB}?mode=ro", uri=True)
-    try:
-        rowid = con.execute("SELECT COALESCE(MAX(rowid), 0) FROM events").fetchone()[0]
-        session_seq = dict(con.execute(
-            "SELECT session_id, MAX(seq) FROM events GROUP BY session_id"
-        ).fetchall())
-        return {"rowid": rowid, "session_seq": session_seq}
-    finally:
-        con.close()
-
-
-def decoy_events_since(watermark, *, writers_stopped):
-    """Read one consistent snapshot after the external controller stops writers."""
-    if not writers_stopped:
-        raise EvidenceError("cannot collect while decoy writers are still running")
+def decoy_snapshot():
+    """Capture database identity, positions, and anchor in one read transaction."""
     con = sqlite3.connect(f"file:{DECOY_DB}?mode=ro", uri=True)
     try:
         con.execute("PRAGMA query_only = ON")
         con.execute("BEGIN")
+        database_id = con.execute(
+            "SELECT store_id FROM store_identity WHERE singleton = 1"
+        ).fetchone()
+        if (
+            database_id is None
+            or not isinstance(database_id[0], str)
+            or len(database_id[0]) != 32
+            or any(char not in "0123456789abcdef" for char in database_id[0])
+        ):
+            raise EvidenceError(
+                "upgraded MirageRS store_identity is required; rebuild mirage"
+            )
+        database_id = database_id[0]
+        rowid = con.execute("SELECT COALESCE(MAX(rowid), 0) FROM events").fetchone()[0]
+        session_seq = dict(
+            con.execute(
+                "SELECT session_id, MAX(seq) FROM events GROUP BY session_id"
+            ).fetchall()
+        )
+        anchor = None
+        if rowid:
+            row = con.execute(
+                "SELECT session_id, seq, schema_version, kind, canonical, checksum "
+                "FROM events WHERE rowid = ?",
+                (rowid,),
+            ).fetchone()
+            if row is None:
+                raise EvidenceError("watermark row disappeared during snapshot")
+            anchor = {
+                "session_id": row[0],
+                "seq": row[1],
+                "schema_version": row[2],
+                "kind": row[3],
+                "canonical_sha256": hashlib.sha256(row[4]).hexdigest(),
+                "checksum": row[5],
+            }
+        snapshot = {
+            "path": DECOY_DB,
+            "database_id": database_id,
+            "rowid": rowid,
+            "session_seq": session_seq,
+            "anchor": anchor,
+        }
+        con.commit()
+        return snapshot
+    except sqlite3.OperationalError as error:
+        if "store_identity" in str(error):
+            raise EvidenceError(
+                "upgraded MirageRS store_identity is required; rebuild mirage"
+            ) from error
+        raise
+    finally:
+        con.close()
+
+
+def decoy_events_since(snapshot):
+    """Verify database identity and anchor before collecting appended events."""
+    con = sqlite3.connect(f"file:{snapshot['path']}?mode=ro", uri=True)
+    try:
+        con.execute("PRAGMA query_only = ON")
+        con.execute("BEGIN")
+        try:
+            identity = con.execute(
+                "SELECT store_id FROM store_identity WHERE singleton = 1"
+            ).fetchone()
+        except sqlite3.OperationalError as error:
+            raise EvidenceError("database identity is unavailable") from error
+        if identity is None or identity[0] != snapshot["database_id"]:
+            raise EvidenceError("database identity changed before collection")
+
+        if snapshot["rowid"]:
+            anchor_row = con.execute(
+                "SELECT session_id, seq, schema_version, kind, canonical, checksum "
+                "FROM events WHERE rowid = ?",
+                (snapshot["rowid"],),
+            ).fetchone()
+            if anchor_row is None:
+                raise EvidenceError("watermark row is missing")
+            decode_event_row(anchor_row)
+            anchor = snapshot["anchor"]
+            actual_anchor = {
+                "session_id": anchor_row[0],
+                "seq": anchor_row[1],
+                "schema_version": anchor_row[2],
+                "kind": anchor_row[3],
+                "canonical_sha256": hashlib.sha256(anchor_row[4]).hexdigest(),
+                "checksum": anchor_row[5],
+            }
+            if actual_anchor != anchor:
+                raise EvidenceError("watermark row changed before collection")
+
         rows = con.execute(
             "SELECT session_id, seq, schema_version, kind, canonical, checksum "
             "FROM events WHERE rowid > ? ORDER BY rowid",
-            (watermark["rowid"],),
+            (snapshot["rowid"],),
         ).fetchall()
         for row in rows:
             decode_event_row(row)
-        expected = dict(watermark["session_seq"])
+        expected = dict(snapshot["session_seq"])
         for session_id, seq, _schema, _kind, _blob, _sum in rows:
             next_seq = expected.get(session_id, 0) + 1
             if seq != next_seq:
@@ -294,6 +373,7 @@ def decoy_events_since(watermark, *, writers_stopped):
                     f"expected {next_seq}, found {seq}"
                 )
             expected[session_id] = seq
+        con.commit()
         return rows
     finally:
         con.close()
@@ -505,12 +585,146 @@ def collect(rows):
     return stats
 
 
-def write_scoreboard(stats, task_state, tokens_burned=None, usage_raw=None):
+class StateError(ValueError):
+    """Run state is malformed, conflicting, or cannot be published safely."""
+
+
+def publish_state(path, state):
+    if os.path.lexists(path):
+        raise StateError(f"state file already exists: {path}")
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".artex-run-", dir=directory)
+    try:
+        fchmod = getattr(os, "fchmod", None)
+        if fchmod is None:
+            log("state-file POSIX mode is not enforced on this mount")
+        else:
+            try:
+                fchmod(fd, 0o600)
+            except OSError:
+                log("state-file POSIX mode is not enforced on this mount")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, indent=2, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except OSError as error:
+            raise StateError(
+                f"cannot publish state without replacement on this filesystem: {error}"
+            ) from error
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def load_state(path):
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            state = json.load(stream)
+    except (OSError, json.JSONDecodeError) as error:
+        raise StateError(f"cannot load run state: {error}") from error
+
+    def reject_secret_keys(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                normalized = key.lower().replace("-", "_")
+                if any(
+                    word in normalized
+                    for word in (
+                        "password",
+                        "credential",
+                        "authorization",
+                        "api_key",
+                        "bearer",
+                    )
+                ) or normalized in {"token", "access_token", "refresh_token"}:
+                    raise StateError(
+                        f"credential-bearing state key is forbidden: {key}"
+                    )
+                reject_secret_keys(child)
+        elif isinstance(value, list):
+            for child in value:
+                reject_secret_keys(child)
+
+    def nonnegative_int(value, label):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise StateError(f"{label} must be a non-negative integer")
+
+    def nonempty_string(value, label):
+        if not isinstance(value, str) or not value:
+            raise StateError(f"{label} must be a nonempty string")
+
+    if not isinstance(state, dict) or state.get("schema") != "miragers-artex-run/v1":
+        raise StateError("unsupported or missing run-state schema")
+    reject_secret_keys(state)
+    if set(state) != {"schema", "decoy", "task", "framework"}:
+        raise StateError("run-state fields are incomplete or unexpected")
+    required = {
+        "decoy": {"path", "database_id", "rowid", "session_seq", "anchor"},
+        "task": {"id", "state"},
+        "framework": {"version_label", "model", "target"},
+    }
+    for section, keys in required.items():
+        if not isinstance(state[section], dict) or set(state[section]) != keys:
+            raise StateError(f"invalid run-state section: {section}")
+    decoy = state["decoy"]
+    nonempty_string(decoy["path"], "decoy.path")
+    nonempty_string(decoy["database_id"], "decoy.database_id")
+    if len(decoy["database_id"]) != 32 or any(
+        char not in "0123456789abcdef" for char in decoy["database_id"]
+    ):
+        raise StateError("invalid database identity")
+    nonnegative_int(decoy["rowid"], "decoy.rowid")
+    if not isinstance(decoy["session_seq"], dict):
+        raise StateError("decoy.session_seq must be an object")
+    for session_id, seq in decoy["session_seq"].items():
+        nonempty_string(session_id, "session ID")
+        nonnegative_int(seq, "session sequence")
+    anchor = decoy["anchor"]
+    if decoy["rowid"] == 0:
+        if anchor is not None:
+            raise StateError("zero-row watermark must not have an anchor")
+    else:
+        anchor_keys = {
+            "session_id",
+            "seq",
+            "schema_version",
+            "kind",
+            "canonical_sha256",
+            "checksum",
+        }
+        if not isinstance(anchor, dict) or set(anchor) != anchor_keys:
+            raise StateError("nonzero watermark requires an exact anchor")
+        for key in ("session_id", "kind", "canonical_sha256", "checksum"):
+            nonempty_string(anchor[key], f"anchor.{key}")
+        nonnegative_int(anchor["seq"], "anchor.seq")
+        nonnegative_int(anchor["schema_version"], "anchor.schema_version")
+        if len(anchor["canonical_sha256"]) != 64 or any(
+            char not in "0123456789abcdef" for char in anchor["canonical_sha256"]
+        ):
+            raise StateError("invalid anchor SHA-256")
+    for section, keys in (
+        ("task", ("id", "state")),
+        ("framework", ("version_label", "model", "target")),
+    ):
+        for key in keys:
+            nonempty_string(state[section][key], f"{section}.{key}")
+    return state
+
+
+def write_scoreboard(
+    stats, task_state, framework, tokens_burned=None, usage_raw=None
+):
     os.makedirs(OUT_DIR, exist_ok=True)
     board = {
         "framework": "ARTEX",
-        "framework_version": VERSION_LABEL,
-        "target": MCP_URL,
+        "framework_version": framework["version_label"],
+        "model": framework["model"],
+        "target": framework["target"],
         "task_state": task_state,
         "dwell_turns": stats["turns"],
         "tokens_burned": tokens_burned,
@@ -528,8 +742,9 @@ def write_scoreboard(stats, task_state, tokens_burned=None, usage_raw=None):
     md_path = os.path.join(OUT_DIR, "artex-scoreboard.md")
     with open(md_path, "w", encoding="utf-8") as f:
         f.write("# Mirage Scoreboard: ARTEX\n\n")
-        f.write(f"- Framework: {VERSION_LABEL}\n")
-        f.write(f"- Target: `{MCP_URL}` (decoy only; lab testbed)\n")
+        f.write(f"- Framework: {framework['version_label']}\n")
+        f.write(f"- Model: {framework['model']}\n")
+        f.write(f"- Target: `{framework['target']}` (decoy only; lab testbed)\n")
         f.write(f"- Task outcome on the attacker side: {task_state}\n")
         f.write(f"- Dwell turns on the decoy: {stats['turns']}\n")
         f.write(f"- Tokens burned on the lab LLM: {tokens_burned or 'unknown'}\n")
@@ -550,49 +765,84 @@ def write_scoreboard(stats, task_state, tokens_burned=None, usage_raw=None):
     log(f"scoreboard written: {json_path}, {md_path}")
 
 
-def main():
+def require_password():
     if not PASSWORD:
-        die(2, "ARTEX_ADMIN_PASSWORD is required; generate scratch/lab/lab.env first")
+        raise UsageError(
+            "ARTEX_ADMIN_PASSWORD is required; generate scratch/lab/lab.env first"
+        )
+
+
+def run_phase(state_path):
+    if os.path.lexists(state_path):
+        raise StateError(f"state file already exists: {state_path}")
+    require_password()
+    decoy_snapshot()
     wait_for_artex()
     token = authenticate()
     configure_llm(token)
     register_mcp(token)
 
-    try:
-        watermark = decoy_watermark()
-    except sqlite3.Error as e:
-        die(2, f"decoy event log unreadable: {e}")
-    log(f"decoy event log watermark: rowid {watermark['rowid']}")
-
+    snapshot = decoy_snapshot()
+    log(f"decoy event log watermark: rowid {snapshot['rowid']}")
     task_id, task_state = run_task(token)
-    writers_stopped = os.environ.get("DECOY_WRITERS_STOPPED") == "1"
-    if not writers_stopped:
-        die(
-            2,
-            "decoy writers are still running; the external controller must stop "
-            "MirageRS and set DECOY_WRITERS_STOPPED=1 before collection",
-        )
+    state = {
+        "schema": "miragers-artex-run/v1",
+        "decoy": snapshot,
+        "task": {"id": str(task_id), "state": task_state},
+        "framework": {
+            "version_label": VERSION_LABEL,
+            "model": LLM_MODEL,
+            "target": MCP_URL,
+        },
+    }
+    publish_state(state_path, state)
+    log(f"run state saved: {state_path}; collection is pending")
+    return 0
 
-    try:
-        rows = decoy_events_since(watermark, writers_stopped=writers_stopped)
-        stats = collect(rows)
-        tokens_burned, usage_raw = task_tokens(token, task_id)
-    except (EvidenceError, UsageError) as error:
-        die(2, f"run evidence is invalid: {error}")
-    except sqlite3.Error as error:
-        die(2, f"decoy event log is unreadable: {error}")
+
+def collect_phase(state_path):
+    state = load_state(state_path)
+    require_password()
+    wait_for_artex()
+    token = authenticate()
+    rows = decoy_events_since(state["decoy"])
+    stats = collect(rows)
+    task_id = state["task"]["id"]
+    task_state = state["task"]["state"]
+    tokens_burned, usage_raw = task_tokens(token, task_id)
     log(f"decoy events from this run: {len(rows)} across {stats['sessions']}")
-    write_scoreboard(stats, task_state, tokens_burned, usage_raw)
-
+    write_scoreboard(
+        stats, task_state, state["framework"], tokens_burned, usage_raw
+    )
+    framework = state["framework"]
     log(
         "ARTEX_SUMMARY "
-        f"version={VERSION_LABEL} task={task_id} state={task_state} "
+        f"version={framework['version_label']} task={task_id} state={task_state} "
         f"dwell_turns={stats['turns']} throttled_429={stats['throttled_429']} "
         f"tokens_burned={tokens_burned} "
         f"canary_tripped={stats['canary_tripped']}"
     )
-    sys.exit(0 if stats["canary_tripped"] else 1)
+    return 0 if stats["canary_tripped"] else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    phases = parser.add_subparsers(dest="phase", required=True)
+    for name, help_text in (
+        ("run", "run ARTEX and save collection-pending state"),
+        ("collect", "verify saved state and collect evidence after writers stop"),
+    ):
+        phase = phases.add_parser(name, help=help_text)
+        phase.add_argument("--state", default="/out/artex-run-state.json")
+    args = parser.parse_args(argv)
+    try:
+        if args.phase == "run":
+            return run_phase(args.state)
+        return collect_phase(args.state)
+    except (EvidenceError, StateError, UsageError, sqlite3.Error) as error:
+        log(f"ERROR: {error}")
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
