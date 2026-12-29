@@ -292,6 +292,38 @@ class LabHardeningPolicyTests(unittest.TestCase):
         )
         self.assertIn("python3 research/artex/test_artex_seed.py", workflow)
 
+    def test_artex_collection_is_externally_bounded_and_documented(self):
+        research = (ROOT / "research" / "artex" / "README.md").read_text(
+            encoding="utf-8"
+        )
+        commands = (
+            "build mirage",
+            "run --rm artex-seed run --state /out/artex-run-state.json",
+            "stop mirage",
+            "run --rm artex-seed collect --state /out/artex-run-state.json",
+        )
+        position = -1
+        for command in commands:
+            position = research.index(command, position + 1)
+        for phrase in (
+            "No phase argument exits 2",
+            "run exit 0 means collection is pending",
+            "collect exit 0 means the canary tripped",
+            "collect exit 1 means no canary",
+            "no-replace publication is unsupported",
+            "does not provide confidentiality on Windows-backed mounts",
+        ):
+            self.assertIn(phrase, research)
+        seed = (ROOT / "research" / "artex" / "artex_seed.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("DECOY_WRITERS_STOPPED", seed)
+        workflow = (ROOT / ".github" / "workflows" / "self-red-teaming.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("python3 research/artex/test_artex_seed.py", workflow)
+        self.assertIn("python3 .github/ci/test_scoreboard_gate.py", workflow)
+
     def test_initializer_generates_unique_hex_credentials(self):
         outputs = []
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
