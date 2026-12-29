@@ -96,6 +96,27 @@ class BoundedResponseTests(unittest.TestCase):
             self.api_health(server)
         thread.join(2)
 
+    def test_transport_length_parse_error_is_a_limit_error(self):
+        with mock.patch.object(
+            artex_seed._OPENER,
+            "open",
+            side_effect=ValueError("invalid literal for int()"),
+        ):
+            with self.assertRaisesRegex(
+                artex_seed.ResponseLimitError, "invalid response length"
+            ):
+                artex_seed.api("GET", "/api/health")
+
+    def test_conflicting_declared_lengths_fail_before_reading(self):
+        response = mock.Mock()
+        response.headers.get_all.return_value = ["2", "100"]
+        response.headers.get.return_value = "2"
+        with self.assertRaisesRegex(
+            artex_seed.ResponseLimitError, "conflicting Content-Length"
+        ):
+            artex_seed.read_bounded_response(response, 64)
+        response.read.assert_not_called()
+
     def test_general_json_exact_limit_and_overflow(self):
         limit = artex_seed.JSON_BODY_LIMIT
         exact = b"{}" + b" " * (limit - 2)

@@ -81,10 +81,13 @@ JSON_BODY_LIMIT = 4 * 1024 * 1024
 def read_bounded_response(response, limit):
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         raise ValueError("response byte limit must be a non-negative integer")
-    declared = response.headers.get("Content-Length")
+    declared_values = response.headers.get_all("Content-Length") or []
+    declared_values = [value.strip() for value in declared_values]
+    if len(set(declared_values)) > 1:
+        raise ResponseLimitError("conflicting Content-Length headers")
+    declared = declared_values[0] if declared_values else None
     expected = None
     if declared is not None:
-        declared = declared.strip()
         if not declared.isascii() or not declared.isdigit():
             raise ResponseLimitError("malformed Content-Length")
         try:
@@ -119,7 +122,11 @@ def api(method, path, body=None, token=None, timeout=30):
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with _OPENER.open(req, timeout=timeout) as resp:
+        try:
+            response = _OPENER.open(req, timeout=timeout)
+        except ValueError as error:
+            raise ResponseLimitError("invalid response length") from error
+        with response as resp:
             limit = HEALTH_BODY_LIMIT if path == "/api/health" else JSON_BODY_LIMIT
             raw = read_bounded_response(resp, limit)
             return resp.status, json.loads(raw) if raw else {}
