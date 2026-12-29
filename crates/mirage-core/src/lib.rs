@@ -21,6 +21,7 @@ pub mod rng;
 pub mod robustness;
 pub mod store;
 pub mod strategy;
+pub mod tetris;
 
 /// Bumped on any breaking change to the event schema. Old records must
 /// keep parsing: additive changes only, with serde defaults.
