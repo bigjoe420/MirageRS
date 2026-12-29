@@ -87,7 +87,10 @@ def read_bounded_response(response, limit):
         declared = declared.strip()
         if not declared.isascii() or not declared.isdigit():
             raise ResponseLimitError("malformed Content-Length")
-        expected = int(declared)
+        try:
+            expected = int(declared)
+        except ValueError as error:
+            raise ResponseLimitError("invalid Content-Length") from error
         if expected > limit:
             raise ResponseLimitError(f"declared body exceeds {limit} bytes")
     raw = response.read(limit + 1)
@@ -100,6 +103,14 @@ def read_bounded_response(response, limit):
     return raw
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def api(method, path, body=None, token=None, timeout=30):
     url = ARTEX_URL + path
     data = json.dumps(body).encode() if body is not None else None
@@ -108,7 +119,7 @@ def api(method, path, body=None, token=None, timeout=30):
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             limit = HEALTH_BODY_LIMIT if path == "/api/health" else JSON_BODY_LIMIT
             raw = read_bounded_response(resp, limit)
             return resp.status, json.loads(raw) if raw else {}

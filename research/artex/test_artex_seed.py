@@ -15,14 +15,18 @@ SPEC.loader.exec_module(artex_seed)
 
 
 class BoundedResponseTests(unittest.TestCase):
-    def serve(self, body, declared=None, status=200):
+    def serve(self, body, declared=None, status=200, headers=None, hits=None):
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.0"
 
             def do_GET(self):
+                if hits is not None:
+                    hits.append(self.headers.get("Authorization"))
                 self.send_response(status)
                 if declared is not None:
                     self.send_header("Content-Length", str(declared))
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(body)
                 self.close_connection = True
@@ -31,15 +35,19 @@ class BoundedResponseTests(unittest.TestCase):
                 pass
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.timeout = 0.2
         thread = threading.Thread(target=server.handle_request, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
         return server, thread
 
-    def api_health(self, server):
+    def api_path(self, server, path, token=None):
         origin = f"http://127.0.0.1:{server.server_port}"
         with mock.patch.object(artex_seed, "ARTEX_URL", origin):
-            return artex_seed.api("GET", "/api/health", timeout=2)
+            return artex_seed.api("GET", path, token=token, timeout=2)
+
+    def api_health(self, server):
+        return self.api_path(server, "/api/health")
 
     def test_truncated_valid_json_prefix_fails(self):
         server, thread = self.serve(b"{}", declared=100)
@@ -66,12 +74,42 @@ class BoundedResponseTests(unittest.TestCase):
                     self.api_health(server)
                 thread.join(2)
 
-    def test_malformed_negative_and_oversize_lengths_fail(self):
-        for declared in ("-1", "not-a-number", 65):
+    def test_early_declared_size_rejection_uses_real_health_limit(self):
+        server, thread = self.serve(b"{}", declared=64 * 1024 + 1)
+        with self.assertRaisesRegex(
+            artex_seed.ResponseLimitError, "declared body exceeds"
+        ):
+            self.api_health(server)
+        thread.join(2)
+
+    def test_malformed_and_negative_lengths_fail(self):
+        for declared in ("-1", "not-a-number"):
             with self.subTest(declared=declared):
                 server, thread = self.serve(b"{}", declared=declared)
                 with self.assertRaises(artex_seed.ResponseLimitError):
                     self.api_health(server)
+                thread.join(2)
+
+    def test_overlong_numeric_length_is_a_limit_error(self):
+        server, thread = self.serve(b"{}", declared="9" * 5000)
+        with self.assertRaises(artex_seed.ResponseLimitError):
+            self.api_health(server)
+        thread.join(2)
+
+    def test_general_json_exact_limit_and_overflow(self):
+        limit = artex_seed.JSON_BODY_LIMIT
+        exact = b"{}" + b" " * (limit - 2)
+        server, thread = self.serve(exact, declared=len(exact))
+        status, body = self.api_path(server, "/api/tasks")
+        self.assertEqual((status, body), (200, {}))
+        thread.join(2)
+
+        overflow = b"{}" + b" " * (limit - 1)
+        for declared in (len(overflow), None):
+            with self.subTest(declared=declared):
+                server, thread = self.serve(overflow, declared=declared)
+                with self.assertRaises(artex_seed.ResponseLimitError):
+                    self.api_path(server, "/api/tasks")
                 thread.join(2)
 
     def test_http_error_body_is_bounded(self):
@@ -79,6 +117,19 @@ class BoundedResponseTests(unittest.TestCase):
         with self.assertRaises(artex_seed.ResponseLimitError):
             self.api_health(server)
         thread.join(2)
+
+    def test_redirect_is_refused_without_contacting_or_leaking_to_target(self):
+        target_hits = []
+        target, target_thread = self.serve(b"{}", declared=2, hits=target_hits)
+        target_url = f"http://127.0.0.1:{target.server_port}/api/health"
+        source, source_thread = self.serve(
+            b"{}", declared=2, status=302, headers={"Location": target_url}
+        )
+        status, _ = self.api_path(source, "/api/health", token="secret")
+        self.assertEqual(status, 302)
+        source_thread.join(2)
+        target_thread.join(2)
+        self.assertEqual(target_hits, [])
 
     def test_health_limit_error_is_not_retried(self):
         with mock.patch.object(
