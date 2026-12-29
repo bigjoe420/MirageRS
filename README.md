@@ -9,7 +9,8 @@ Model Context Protocol. MirageRS answers with a decoy MCP server that keeps
 an attacking agent immersed in a consistent, progressively deepening fake
 environment: decoy tools unlock in stages, the world state stays coherent
 across turns, and every session is recorded for analysis. The goal is to
-hold the attacker, measure the hold, and learn who sent it.
+hold the attacker, measure the hold, and collect low-confidence, spoofable
+attribution telemetry.
 
 **Security boundary:** MirageRS currently has no trusted-client allowlist or
 bypass and cannot distinguish a legitimate internal agent from a scanner. Do

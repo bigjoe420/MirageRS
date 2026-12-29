@@ -268,6 +268,17 @@ class LabHardeningPolicyTests(unittest.TestCase):
         self.assertIn("automatic source archives", top)
         self.assertIn("separate repository", top)
 
+    def test_attribution_is_low_confidence_and_artex_tests_run_in_ci(self):
+        readme = " ".join(
+            (ROOT / "README.md").read_text(encoding="utf-8").split()
+        )
+        self.assertNotIn("learn who sent it", readme)
+        self.assertIn("low-confidence, spoofable attribution telemetry", readme)
+        workflow = (ROOT / ".github" / "workflows" / "self-red-teaming.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("python3 research/artex/test_artex_seed.py", workflow)
+
     def test_initializer_generates_unique_hex_credentials(self):
         outputs = []
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
