@@ -1,10 +1,9 @@
 //! Persona loader: parses the versioned YAML persona definitions in
 //! `personas/` into typed worlds (KIMI.md Commandment II).
 //!
-//! Security pass for `serde_yaml_ng` lives in the crate manifest; this
-//! module only consumes its output. Load failures are plain-English
-//! errors naming the file and the field at fault, because a decoy server
-//! that cannot explain a broken persona is itself a liability.
+//! `serde-saphyr` is configured here with a pre-parse byte cap, strict
+//! duplicate/tag handling, and explicit resource budgets. Load failures
+//! remain plain-English errors naming the file and field at call sites.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -12,10 +11,18 @@ use std::fmt;
 
 use serde::Deserialize;
 
+/// Local persona fixtures are small; reject pathological inputs before parsing.
+pub const MAX_PERSONA_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug)]
 pub enum PersonaError {
     Yaml {
         source: String,
+    },
+    /// The input exceeded the fixed local-persona byte limit.
+    TooLarge {
+        size: usize,
+        limit: usize,
     },
     /// A tool references a payload template that the persona does not define.
     MissingPayloadTemplate {
@@ -35,6 +42,10 @@ impl fmt::Display for PersonaError {
             PersonaError::Yaml { source } => {
                 write!(f, "persona file is not valid YAML: {source}")
             }
+            PersonaError::TooLarge { size, limit } => write!(
+                f,
+                "persona file is too large: {size} bytes exceeds the 1 MiB limit ({limit} bytes)"
+            ),
             PersonaError::MissingPayloadTemplate { tool, template } => write!(
                 f,
                 "tool '{tool}' references payload template '{template}', which the persona does not define"
@@ -130,8 +141,46 @@ pub struct CanaryWiring {
 impl PersonaFile {
     /// Parse a persona from YAML text.
     pub fn load_yaml(text: &str) -> Result<Self, PersonaError> {
-        serde_yaml_ng::from_str(text).map_err(|e| PersonaError::Yaml {
-            source: e.to_string(),
+        if text.len() > MAX_PERSONA_BYTES {
+            return Err(PersonaError::TooLarge {
+                size: text.len(),
+                limit: MAX_PERSONA_BYTES,
+            });
+        }
+        let options = serde_saphyr::options! {
+            with_snippet: false,
+            budget: serde_saphyr::budget! {
+                max_reader_input_bytes: Some(MAX_PERSONA_BYTES),
+                flow_nesting_limit: 32,
+                max_events: 50_000,
+                max_aliases: 32,
+                max_anchors: 32,
+                max_recorded_anchor_events: 10_000,
+                max_recorded_anchor_bytes: MAX_PERSONA_BYTES,
+                max_depth: 32,
+                max_inclusion_depth: 0,
+                max_documents: 1,
+                max_nodes: 20_000,
+                max_total_scalar_bytes: MAX_PERSONA_BYTES,
+                max_merge_keys: 64,
+            },
+            duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
+            reject_unsupported_tags: true,
+            strict_booleans: true,
+            null_as_string: true,
+        };
+        let mut path = None;
+        serde_saphyr::with_deserializer_from_str_with_options(text, options, |de| {
+            serde_path_to_error::deserialize(de).map_err(|error| {
+                path = Some(error.path().to_string());
+                error.into_inner()
+            })
+        })
+        .map_err(|e| PersonaError::Yaml {
+            source: match path {
+                Some(path) if path != "." => format!("{path}: {e}"),
+                _ => e.to_string(),
+            },
         })
     }
 
@@ -242,6 +291,48 @@ mod tests {
     }
 
     #[test]
+    fn null_and_boolean_scalars_keep_yaml_12_compatibility() {
+        let text = r#"
+persona:
+  id: compatibility
+  name: Compatibility
+  synthetic: false
+  domain: null
+  voice: ~
+canary: null
+facts:
+  blank:
+  explicit_null: null
+  tilde: ~
+"#;
+        let persona =
+            PersonaFile::load_yaml(text).expect("standard null and boolean scalars parse");
+        assert!(!persona.persona.synthetic);
+        assert_eq!(persona.persona.domain, None);
+        assert_eq!(persona.persona.voice, None);
+        assert!(persona.canary.is_none());
+        assert_eq!(persona.facts["blank"], "");
+        assert_eq!(persona.facts["explicit_null"], "null");
+        assert_eq!(persona.facts["tilde"], "~");
+
+        let empty_facts = "persona:\n  id: empty-facts\n  name: Empty Facts\nfacts:\n";
+        let persona = PersonaFile::load_yaml(empty_facts)
+            .expect("empty facts mapping parses as a collection");
+        assert!(persona.facts.is_empty());
+
+        for legacy_boolean in ["yes", "no", "on", "off"] {
+            let legacy = text.replace("synthetic: false", &format!("synthetic: {legacy_boolean}"));
+            assert!(
+                matches!(
+                    PersonaFile::load_yaml(&legacy),
+                    Err(PersonaError::Yaml { .. })
+                ),
+                "YAML 1.1 boolean spelling {legacy_boolean:?} must not be inferred"
+            );
+        }
+    }
+
+    #[test]
     fn visibility_follows_the_unlock_chain() {
         let persona = PersonaFile::load_yaml(STAGING).expect("parse");
         let mut satisfied = BTreeSet::new();
@@ -304,6 +395,42 @@ entry_tools:
     }
 
     #[test]
+    fn yaml_errors_do_not_render_source_excerpts() {
+        let text =
+            "persona:\n  id: staging\n  name: Excerpt\nfacts: {secret: EXCERPT_SECRET_MARKER, broken: *missing_anchor}\n";
+        let err = PersonaFile::load_yaml(text).expect_err("unknown alias must fail");
+        let message = err.to_string();
+        assert!(
+            !message.contains("EXCERPT_SECRET_MARKER"),
+            "parser error exposed adjacent secret content: {message}"
+        );
+        assert!(
+            message.contains("line") && message.contains("column"),
+            "parser error should retain a line and column location: {message}"
+        );
+    }
+
+    #[test]
+    fn yaml_type_errors_include_field_path_and_location_without_excerpts() {
+        let text = "persona:\n  id: staging\n  name: {secret: PRIVATE_MARKER}\n";
+        let message = PersonaFile::load_yaml(text).unwrap_err().to_string();
+        assert!(message.contains("persona.name"), "{message}");
+        assert!(
+            message.contains("line") && message.contains("column"),
+            "{message}"
+        );
+        assert!(!message.contains("PRIVATE_MARKER"), "{message}");
+    }
+
+    #[test]
+    fn yaml_rejects_multiple_documents() {
+        let text =
+            "persona:\n  id: first\n  name: First\n---\npersona:\n  id: second\n  name: Second\n";
+        let message = PersonaFile::load_yaml(text).unwrap_err().to_string();
+        assert!(message.contains("document"), "{message}");
+    }
+
+    #[test]
     fn dangling_unlock_dependency_is_caught() {
         let text = r#"
 persona:
@@ -328,5 +455,131 @@ payloads:
             matches!(err, PersonaError::MissingUnlockDependency { .. }),
             "got {err}"
         );
+    }
+
+    #[test]
+    fn shipped_personas_are_far_below_the_byte_limit() {
+        assert!(STAGING.len() < MAX_PERSONA_BYTES / 16);
+        assert_eq!(STAGING.replace("\r\n", "\n").len(), 7_715);
+    }
+
+    #[test]
+    fn oversized_persona_is_rejected_before_yaml_parsing() {
+        let text = "x".repeat(MAX_PERSONA_BYTES + 1);
+        let err = PersonaFile::load_yaml(&text).expect_err("oversize input must fail");
+        assert!(matches!(
+            err,
+            PersonaError::TooLarge { size, limit }
+            if size == MAX_PERSONA_BYTES + 1 && limit == MAX_PERSONA_BYTES
+        ));
+        assert!(err.to_string().contains("1 MiB"));
+    }
+
+    #[test]
+    fn multibyte_utf8_counts_bytes_not_characters() {
+        let text = "é".repeat(MAX_PERSONA_BYTES / 2 + 1);
+        assert_eq!(text.chars().count(), MAX_PERSONA_BYTES / 2 + 1);
+        assert!(matches!(
+            PersonaFile::load_yaml(&text),
+            Err(PersonaError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn duplicate_keys_are_rejected_readably() {
+        let text =
+            "persona:\n  id: staging\n  name: Duplicate\nfacts:\n  same: first\n  same: second\n";
+        let err = PersonaFile::load_yaml(text).expect_err("duplicate key must fail");
+        assert!(matches!(err, PersonaError::Yaml { .. }));
+        let message = err.to_string();
+        assert!(message.starts_with("persona file is not valid YAML:"));
+        assert!(message.to_ascii_lowercase().contains("duplicate"));
+    }
+
+    #[test]
+    fn excessive_nesting_hits_a_budget_without_panicking() {
+        let mut text = String::from("persona:\n  id: staging\n  name: Deep\nextra:\n");
+        for depth in 1..40 {
+            text.push_str(&format!("{}nested:\n", "  ".repeat(depth)));
+        }
+        text.push_str(&format!("{}value\n", "  ".repeat(40)));
+        let err = PersonaFile::load_yaml(&text).expect_err("deep input must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("budget breached: Depth"),
+            "deep nesting must hit the depth budget, got: {message}"
+        );
+
+        let shallow = "persona:\n  id: staging\n  name: Deep\nextra:\n  nested: value\n";
+        PersonaFile::load_yaml(shallow).expect("shallow payload must load");
+    }
+
+    #[test]
+    fn alias_expansion_hits_a_budget_without_panicking() {
+        let mut text = String::from("persona:\n  id: &id staging\n  name: test\nfacts:\n");
+        for index in 0..40 {
+            text.push_str(&format!("  fact{index}: *id\n"));
+        }
+        let err = PersonaFile::load_yaml(&text).expect_err("alias budget must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("budget breached: Aliases"),
+            "alias count must hit the alias budget, got: {message}"
+        );
+    }
+
+    #[test]
+    fn expanded_alias_scalar_bytes_hit_a_separate_budget() {
+        let blob = "x".repeat(35_000);
+        let mut text = format!(
+            "persona:\n  id: staging\n  name: Scalar Budget\npayloads:\n  p:\n    variants:\n      - &blob \"{blob}\"\n"
+        );
+        for _ in 0..30 {
+            text.push_str("      - *blob\n");
+        }
+        let err = PersonaFile::load_yaml(&text).expect_err("expanded scalar budget must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("budget breached: ScalarBytes"),
+            "expanded scalar bytes must hit their budget, got: {message}"
+        );
+    }
+
+    #[test]
+    fn unsupported_tags_are_rejected() {
+        let text = "persona:\n  id: staging\n  name: !include test\n";
+        let err = PersonaFile::load_yaml(text).expect_err("include tag must fail");
+        assert!(
+            err.to_string().contains("unsupported tag `!include`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn anchors_aliases_and_merge_keys_keep_their_yaml_semantics() {
+        let text = r#"
+persona: &identity
+  id: merged
+  name: Merged World
+entry_tools:
+  - &runbook
+    name: read_runbook
+    description: Read the runbook
+    payload_template: runbook
+  - <<: *runbook
+    name: read_deploy_log
+payloads:
+  runbook:
+    variants: [*identity]
+"#;
+        let err = PersonaFile::load_yaml(text).expect_err("invalid variant type must fail");
+        assert!(matches!(err, PersonaError::Yaml { .. }));
+
+        let valid = text.replace("variants: [*identity]", "variants: [\"deploy\"]");
+        let persona = PersonaFile::load_yaml(&valid).expect("merge syntax parses");
+        assert_eq!(persona.persona.id, "merged");
+        assert_eq!(persona.entry_tools[1].name, "read_deploy_log");
+        assert_eq!(persona.entry_tools[1].description, "Read the runbook");
+        assert_eq!(persona.payload_variants("runbook"), &["deploy".to_string()]);
     }
 }

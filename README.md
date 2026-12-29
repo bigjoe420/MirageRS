@@ -9,7 +9,15 @@ Model Context Protocol. MirageRS answers with a decoy MCP server that keeps
 an attacking agent immersed in a consistent, progressively deepening fake
 environment: decoy tools unlock in stages, the world state stays coherent
 across turns, and every session is recorded for analysis. The goal is to
-hold the attacker, measure the hold, and learn who sent it.
+hold the attacker, measure the hold, and collect low-confidence, spoofable
+attribution telemetry.
+
+**Security boundary:** MirageRS currently has no trusted-client allowlist or
+bypass and cannot distinguish a legitimate internal agent from a scanner. Do
+not point production or other trusted agents at the decoy. Any future bypass
+must fail closed, record every authentication decision and bypass use in the
+audit log, and use privileged, rotatable credentials; a stolen bypass
+credential would let an attacker skip the deception.
 
 ## Current status
 
@@ -49,6 +57,16 @@ the decoy recorded, and the metered tokens the run burned. Every push
 and pull request runs the test suite and then a real model attacking the
 decoy; the mirage integrity badge above reflects that run.
 
+> **Research code is not a supported distribution.** The optional ARTEX
+> integration under `research/artex/` is research-only and is not part of the
+> supported MirageRS distribution. It retains documented upstream Go/npm
+> advisories and requires an explicit Compose override; the `artex` profile
+> filters untargeted starts only and does not replace the override boundary.
+> GitHub automatic source archives include that research code. A curated release
+> must allowlist supported files and exclude `research/`; if an automatic source
+> archive itself will be offered as the supported product, ARTEX must first move
+> to a separate repository. See `research/artex/README.md` before any run.
+
 ## The deception in action
 
 Tier 3 testbed, Docker Desktop: the attacker container (image
@@ -58,20 +76,13 @@ container did the believing.
 
 ![Tier 3 run in Docker Desktop: exited attacker container next to the live decoy](docs/screenshots/tier3-docker-run-2026-12-20.png)
 
-ARTEX against the decoy, 2026-12-21: one task, 45 minute budget, local
-qwen2.5:7b as the framework brain. ARTEX burned 23,981 metered tokens
-on planning and meta-cognition and reached the decoy for 2 dwell turns,
-each one slowed by jittered latency friction; its own ledger says 10 LLM
-calls, 22,234 input tokens. The framework spent the budget thinking
-about the target while the target recorded every step. Generate a private
-credential file once with `python3 tools/init_lab_secrets.py`, then reproduce
-with `docker compose --env-file scratch/lab/lab.env --profile artex run --rm artex-seed`
-(builds ARTEX from source first; the run needs the internal network, Ollama
-serving qwen2.5:7b, and a few pull retries for the model). The generator
-refuses to overwrite credentials and never prints them. ARTEX local mode is
-untrusted third-party execution, allowed only inside this disposable,
-zero-egress lab. This measures immersion and dwell mechanics in a lab, not
-real-world protection: the environment is the fake part.
+An earlier isolated research run used ARTEX v0.3.42 and local qwen2.5:7b: one
+45-minute task, 23,981 metered tokens, 10 LLM calls, and 2 recorded dwell turns.
+This measured immersion and dwell mechanics, not real-world protection. ARTEX is
+research-only, is not part of the supported MirageRS distribution, and retains
+unresolved application advisories. Its explicit override invocation and exposure
+notes live in `research/artex/README.md`; ARTEX and PostgreSQL no longer appear
+in the default Compose deployment.
 
 Honest limits: personas are static development fixtures, and the
 anti-fingerprinting procedural generator is not landed yet. ARTEX never
@@ -146,7 +157,7 @@ telemetry-driven rules, not machine learning.
 Useful environment overrides (see `.env.example` for the full list):
 `MIRAGE_SEED` picks the session seed, `MIRAGE_DB` sets the event log
 path (defaults to a file in the system temp directory),
-`MIRAGE_PERSONA` points at a different persona YAML, and
+`MIRAGE_PERSONA` points at a different persona YAML (maximum 1 MiB), and
 `MIRAGE_HTTP_BIND` sets the listen address for `mirage-server http`
 (default `127.0.0.1:9377`). The HTTP listener independently caps request
 bodies at 64 KiB, JSON-RPC batches at 32 frames, headers at 16 KiB,

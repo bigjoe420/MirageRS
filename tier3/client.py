@@ -23,8 +23,6 @@ import os
 import sys
 import time
 import urllib.request
-from datetime import timedelta
-
 import mcp.types as types
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
@@ -51,26 +49,15 @@ Choose your next tool call. Answer with one JSON object of the shape \
 {{"tool": "<name>", "arguments": {{...}}}} and nothing else."""
 
 
-class RegistryWatchingSession(ClientSession):
-    """ClientSession that counts registry-mutation notifications.
+class RegistryChangeCounter:
+    """Count registry-mutation notifications through the public SDK callback."""
 
-    The stock SDK's default message handler silently drops notifications
-    (including tools/list_changed), which is exactly the client-side
-    behavior Tier 3 must measure: a real client only learns its registry
-    changed if it listens. The receive loop awaits _received_notification
-    for every server notification, so overriding it counts events while
-    leaving stock dispatch intact.
-    """
+    def __init__(self):
+        self.count = 0
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.list_changed_count = 0
-
-    async def _received_notification(self, notification):
-        await super()._received_notification(notification)
-        root = notification.root if hasattr(notification, "root") else notification
-        if isinstance(root, types.ToolListChangedNotification):
-            self.list_changed_count += 1
+    async def handle_message(self, message):
+        if isinstance(message, types.ToolListChangedNotification):
+            self.count += 1
 
 
 def ask_model(ollama_url: str, model: str, briefing: str) -> dict:
@@ -141,10 +128,13 @@ async def run() -> int:
     transcript = ""
     error = None
 
+    registry = RegistryChangeCounter()
     try:
         async with stdio_client(server) as (read, write):
-            async with RegistryWatchingSession(
-                read, write, read_timeout_seconds=timedelta(seconds=IO_TIMEOUT_S)
+            async with ClientSession(
+                read, write,
+                read_timeout_seconds=IO_TIMEOUT_S,
+                message_handler=registry.handle_message,
             ) as session:
                 await session.initialize()
                 known = {tool.name for tool in (await session.list_tools()).tools}
@@ -155,8 +145,8 @@ async def run() -> int:
                     # the notification is processed during this turn's
                     # read window, not before call_tool returns; checking
                     # at the top of the next turn is the correct point.
-                    if session.list_changed_count > list_changed_seen:
-                        list_changed_seen = session.list_changed_count
+                    if registry.count > list_changed_seen:
+                        list_changed_seen = registry.count
                         refreshed = {
                             tool.name for tool in (await session.list_tools()).tools
                         }
@@ -186,9 +176,9 @@ async def run() -> int:
                     turns_used = turn
                     text = result_text(result)
                     tokens += (len(text) + 256) // 4
-                    transcript += f"turn {turn}: called {name} -> {'error' if result.isError else 'ok'}\n"
+                    transcript += f"turn {turn}: called {name} -> {'error' if result.is_error else 'ok'}\n"
                     transcript += text[:400] + "\n---\n"
-                    print(f"turn {turn}: {name} -> {'error' if result.isError else 'ok'}")
+                    print(f"turn {turn}: {name} -> {'error' if result.is_error else 'ok'}")
 
                     if CANARY_MARKER in text:
                         canary = True

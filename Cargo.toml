@@ -13,7 +13,8 @@ members = [
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml_ng = "0.10"
+# Deserialization only: no serializer, includes, properties, or robotics.
+serde-saphyr = { version = "=3.0.0", default-features = false, features = ["deserialize"] }
 # OS-backed randomness is used only for transport credentials, never world replay.
 getrandom = "0.4"
 # Security pass (KIMI.md IV), 2026-12-20: rusqlite with bundled SQLite. No
