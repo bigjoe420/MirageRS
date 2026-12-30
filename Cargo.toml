@@ -4,6 +4,7 @@
 resolver = "2"
 members = [
     "crates/mirage-core",
+    "crates/mirage-pq",
     "crates/mirage-server",
     "crates/mirage-llm",
     "crates/mirage-cli",
@@ -45,3 +46,23 @@ crossterm = { version = "0.29" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "sync", "time", "process"] }
 
 mirage-core = { path = "crates/mirage-core" }
+
+# Security pass (KIMI.md IV), 2026-12-30: pure-Rust signature crates for offline
+# SLH-DSA root certificates and witness-held Ed25519 + ML-DSA-65 checkpoint
+# envelopes. All three declare build = false (no build scripts), are pure Rust
+# with no network code, and support MSRV <= 1.87 (workspace CI uses 1.100.0).
+# Pinned with exact `=` versions and verified in Cargo.lock. Direct features
+# chosen to avoid RNG trait generics (seed-based keygen, deterministic sign):
+# ml-dsa default-features=false (alloc, zeroize); slh-dsa zeroize feature.
+# Normal transitive closure: ml-dsa, slh-dsa, ed25519-dalek, curve25519-dalek,
+# ed25519, signature, digest, crypto-common, block-buffer, hybrid-array,
+# module-lattice, ctutils, cmov, keccak, shake, sponge-cursor, sha2 (0.11), hmac
+# (0.13), generic-array, typenum, const-oid, der, spki, pkcs8, base64ct, rand_core
+# (trait crate only), subtle, cpufeatures, zerocopy (+derive), curve25519-dalek-
+# derive, fiat-crypto, plus build-time serde/syn proc macros already in tree.
+# Note: slh-dsa uses sha2 0.11 / digest 0.11 / hmac 0.13, so they coexist with
+# the workspace's sha2 0.10 / digest 0.10 / hmac 0.12 used by bypass and core.
+ed25519-dalek = "=3.0.0"
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }
+slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
+zeroize = "=1.8.1"

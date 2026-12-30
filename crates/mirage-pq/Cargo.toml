@@ -1,0 +1,17 @@
+[package]
+name = "mirage-pq"
+version = "0.1.0"
+edition = "2021"
+description = "Dual Ed25519 + ML-DSA checkpoint signing and SLH-DSA root certificates"
+license = "MIT"
+
+[dependencies]
+ed25519-dalek.workspace = true
+ml-dsa.workspace = true
+slh-dsa.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+mirage-core.workspace = true
+zeroize.workspace = true
+sha2.workspace = true
