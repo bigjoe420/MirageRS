@@ -12,6 +12,7 @@ use std::sync::Arc;
 use mirage_core::persona::{PersonaFile, MAX_PERSONA_BYTES};
 use mirage_core::store::{EventStore, StoreLimits};
 use mirage_llm::LlmConfig;
+use mirage_server::checkpoint::{run_checkpoint_scheduler, CheckpointConfig};
 use mirage_server::session::Session;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -197,9 +198,17 @@ async fn main() -> ExitCode {
         }
     };
 
+    let checkpoint_cfg = match CheckpointConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            eprintln!("mirage-server: {error}");
+            return ExitCode::from(2);
+        }
+    };
+
     match transport {
-        Transport::Stdio => run_stdio(persona, &seed, store_limits, llm).await,
-        Transport::Http => run_http(persona, &seed, store_limits, llm).await,
+        Transport::Stdio => run_stdio(persona, &seed, store_limits, llm, checkpoint_cfg).await,
+        Transport::Http => run_http(persona, &seed, store_limits, llm, checkpoint_cfg).await,
     }
 }
 
@@ -208,6 +217,7 @@ async fn run_stdio(
     seed: &str,
     limits: StoreLimits,
     llm: Option<LlmConfig>,
+    checkpoint_cfg: Option<CheckpointConfig>,
 ) -> ExitCode {
     let store = match open_store(limits) {
         Ok(s) => s,
@@ -216,6 +226,8 @@ async fn run_stdio(
             return ExitCode::from(2);
         }
     };
+    let _checkpoint_task =
+        checkpoint_cfg.map(|cfg| tokio::spawn(run_checkpoint_scheduler(cfg, db_path(), limits)));
     let mut session = match Session::new(persona, store, seed, "pre-initialize") {
         Ok(s) => s,
         Err(e) => {
@@ -247,6 +259,7 @@ async fn run_http(
     seed: &str,
     limits: StoreLimits,
     llm: Option<LlmConfig>,
+    checkpoint_cfg: Option<CheckpointConfig>,
 ) -> ExitCode {
     let addr = std::env::var("MIRAGE_HTTP_BIND").unwrap_or_else(|_| "127.0.0.1:9377".to_string());
     let addr = match addr.parse::<std::net::SocketAddr>() {
@@ -263,6 +276,8 @@ async fn run_http(
         return ExitCode::from(2);
     }
     let db_path = db_path();
+    let _checkpoint_task = checkpoint_cfg
+        .map(|cfg| tokio::spawn(run_checkpoint_scheduler(cfg, db_path.clone(), limits)));
     let factory: mirage_server::http::StoreFactory = Arc::new(move || {
         EventStore::open_with_limits(&db_path, limits)
             .map_err(|e| format!("cannot open the event log: {e}"))

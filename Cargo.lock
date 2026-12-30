@@ -869,7 +869,11 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "mirage-core",
+ "mirage-pq",
  "mirage-server",
+ "mirage-witness",
+ "reqwest",
+ "rusqlite",
  "serde_json",
  "tokio",
 ]
@@ -919,6 +923,9 @@ dependencies = [
  "hmac 0.12.1",
  "mirage-core",
  "mirage-llm",
+ "mirage-pq",
+ "mirage-witness",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

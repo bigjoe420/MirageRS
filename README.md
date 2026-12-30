@@ -30,6 +30,78 @@ never inherited from `Mcp-Session-Id` alone. Every grant and rejection is
 written to the checksummed event log without token bytes; if recording that
 audit entry fails, the server refuses pass-through.
 
+Event-log integrity and witnessed checkpoints: legacy rows carry an FNV-1a
+64 checksum and new rows carry a domain-separated SHA-256 checksum, but both
+are unkeyed. Anyone with write access to the SQLite file can rewrite an
+earlier row and recompute its per-row checksum. Each insert also extends a
+rolling SHA-256 chain head over `(prev_chain_head, rowid, canonical_bytes)`
+inside the same `IMMEDIATE` transaction. That chain becomes externally
+verifiable only when the optional external witness layer is deployed.
+
+The witness layer (`mirage-witness` plus opt-in `mirage-server` checkpoint
+push) keeps online signing keys off the decoy host. An offline SLH-DSA
+(SHA2-128s, FIPS 205) root key signs a `RootCert` binding a witness-held
+Ed25519 + ML-DSA-65 (FIPS 204) key pair; a checkpoint counts as witnessed
+only when its root certificate verifies against the operator-pinned root
+public key and BOTH online signatures verify (strict AND, so stripping one
+algorithm fails). The external witness stores each canonical checkpoint in
+its own monotonic SQLite ledger, returns byte-identical receipts on identical
+retries, and answers HTTP 409 on conflicting positions without overwrite.
+Server push is off by default (`MIRAGE_CHECKPOINT_INTERVAL_SECS` unset or
+`0`). When enabled (integer `5..=86400`), it requires `MIRAGE_WITNESS_URL`
+(a full `/v1/checkpoints` URL on a literal loopback IP, or matching an exact
+`MIRAGE_WITNESS_ALLOWED_URL` exception), `MIRAGE_WITNESS_PUSH_TOKEN` (at least
+32 ASCII graphic characters), and `MIRAGE_WITNESS_ROOT_PUB` (64 lowercase
+hex characters). The server uses a dedicated `EventStore` handle, disables
+ambient proxies and redirects, caps response bodies at 512 KiB, verifies the
+returned `SignedCheckpoint` locally before treating it as witnessed, and on
+restart reconciles from the witness `GET /v1/head` ledger rather than local
+memory. At most one request is in flight and missed ticks coalesce. If the
+local database `head_rowid` falls below the witness's witnessed `head_rowid`
+(rollback), auto-push halts and logs a loud alert.
+
+For every externally witnessed prefix, this protects against undetected row
+edit, deletion, insertion, reordering, and rollback to an older database file
+by an attacker with write access to the decoy SQLite file, and a decoy-only
+attacker cannot re-sign forged history because the signing keys live on the
+witness host. Verification is auditor-driven (`mirage-cli verify-witness`)
+against a caller-pinned root public key and envelopes pulled from the witness
+(or an exported file); `chain_head` is recomputed from stored row bytes, never
+trusted from the cached column. Exact residual limits remain:
+
+- Un-witnessed tail window: rows written after the last successful checkpoint
+  are not externally anchored. Shortening the interval narrows but never
+  eliminates this window. Witness or network outages never block decoy MCP
+  calls or put witness network waits on the request path, but create an
+  unanchored local tail reported in throttled
+  server logs and never claimed as `witnessed`.
+- Post-compromise fabrication: if a trap is compromised going forward, the
+  witness prevents rewriting the witnessed past, not inventing plausible new
+  decoy traffic. An audit proves the exported database matches the witnessed
+  chain, not that post-compromise rows were produced by unmodified software
+  (remote attestation and TPM monotonic counters are out of scope).
+- Key custody: compromise of the offline SLH-DSA root key undermines all
+  downstream certificates. Keep `root-secret.hex` on an offline operator
+  machine; `checkpoint-cert-issue` signs from exported online public keys so
+  witness private keys never move to the root machine. Key files are written
+  create-new with POSIX `0600` on Unix, which does not provide equivalent
+  confidentiality on Windows mounts. SLH-DSA signing never runs on decoy
+  request threads and online witness signing uses Ed25519 plus ML-DSA-65.
+
+Operator workflow:
+
+```bash
+# Offline machine: writes root-secret.hex (0600), root-pub.hex, online-keys.json,
+# online-pubs.json, and an initial root-cert.json. Never overwrites files.
+./target/debug/mirage-cli checkpoint-keygen --out-dir /secure/keys --days 365
+# Re-issue from public keys only (no online private keys on the offline host):
+./target/debug/mirage-cli checkpoint-cert-issue --root-sk /secure/keys/root-secret.hex \
+  --online-pubs /secure/keys/online-pubs.json --out /secure/keys/next-cert.json --days 365
+# Audit a DB copy against envelopes pulled directly from the witness (or --export FILE):
+./target/debug/mirage-cli verify-witness --db /evidence/decoy.db \
+  --root-pub "$(cat /secure/keys/root-pub.hex)" --witness-url http://127.0.0.1:9787
+```
+
 ## Current status
 
 Milestone M2 is code-complete: the decoy server serves the staging

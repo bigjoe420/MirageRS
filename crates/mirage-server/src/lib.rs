@@ -5,6 +5,7 @@
 //! streamable HTTP) over this.
 
 pub mod bypass;
+pub mod checkpoint;
 pub mod http;
 pub mod rpc;
 pub mod session;

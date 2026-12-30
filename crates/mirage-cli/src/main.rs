@@ -12,6 +12,7 @@ use mirage_core::store::EventStore;
 use mirage_core::EventKind;
 use mirage_server::session::Session;
 
+mod checkpoint;
 mod detection;
 mod tail;
 
@@ -21,6 +22,12 @@ USAGE:
     mirage-cli --simulate                          Replay a canned attacker descent (no Ollama, no Docker, no keys)
     mirage-cli --tail [--session ID]               Live view of a session in the shared event log (MIRAGE_DB)
     mirage-cli --export-detections [--session ID]  Export mapped detection JSON for a recorded session
+    mirage-cli checkpoint-keygen --out-dir DIR [--days N] [--label TEXT]
+                                                 Generate offline SLH-DSA root + online keys and initial RootCert (0600 secret files)
+    mirage-cli checkpoint-cert-issue --root-sk FILE --online-pubs FILE --out FILE [--days N] [--label TEXT]
+                                                 Issue a RootCert from public keys only (online private keys never needed)
+    mirage-cli verify-witness --db FILE --root-pub HEX_OR_FILE (--witness-url URL | --export FILE)
+                                                 Audit a database copy against externally witnessed checkpoints
     mirage-cli --help                              Show this text
 ";
 
@@ -79,6 +86,36 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("checkpoint-keygen") | Some("keygen") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            match run_keygen_cli(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mirage-cli checkpoint-keygen: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("checkpoint-cert-issue") | Some("cert-issue") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            match run_cert_issue_cli(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mirage-cli checkpoint-cert-issue: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("verify-witness") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            match runtime.block_on(run_verify_witness_cli(&args)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mirage-cli verify-witness: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Some(other) => {
             eprintln!("mirage-cli: unknown argument '{other}'.\n\n{USAGE}");
             ExitCode::from(2)
@@ -88,6 +125,77 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn parse_days(map: &std::collections::BTreeMap<String, String>) -> Result<u64, String> {
+    match map.get("--days") {
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|d| (1..=3650).contains(d))
+            .ok_or_else(|| "--days must be an integer between 1 and 3650".to_string()),
+        None => Ok(365),
+    }
+}
+
+fn run_keygen_cli(args: &[String]) -> Result<(), String> {
+    let map = checkpoint::parse_flags(args, &["--out-dir", "--days", "--label"])?;
+    let out_dir = std::path::PathBuf::from(checkpoint::required_flag(&map, "--out-dir")?);
+    let days = parse_days(&map)?;
+    let label = map
+        .get("--label")
+        .map(String::as_str)
+        .unwrap_or("mirage-root");
+    let summary = checkpoint::run_keygen(&out_dir, days, label)?;
+    println!(
+        "checkpoint-keygen: wrote offline root, online witness keys, and RootCert to {}",
+        out_dir.display()
+    );
+    println!(
+        "checkpoint-keygen: pinned root public key (hex): {}",
+        summary.root_pub_hex
+    );
+    println!("checkpoint-keygen: copy online-keys.json and root-cert.json to the witness host; keep root-secret.hex offline");
+    Ok(())
+}
+
+fn run_cert_issue_cli(args: &[String]) -> Result<(), String> {
+    let map = checkpoint::parse_flags(
+        args,
+        &["--root-sk", "--online-pubs", "--out", "--days", "--label"],
+    )?;
+    let root_sk = std::path::PathBuf::from(checkpoint::required_flag(&map, "--root-sk")?);
+    let online_pubs = std::path::PathBuf::from(checkpoint::required_flag(&map, "--online-pubs")?);
+    let out = std::path::PathBuf::from(checkpoint::required_flag(&map, "--out")?);
+    let days = parse_days(&map)?;
+    let label = map
+        .get("--label")
+        .map(String::as_str)
+        .unwrap_or("mirage-root");
+    checkpoint::run_cert_issue(&root_sk, &online_pubs, days, label, &out)?;
+    println!("checkpoint-cert-issue: wrote RootCert to {}", out.display());
+    Ok(())
+}
+
+async fn run_verify_witness_cli(args: &[String]) -> Result<(), String> {
+    let map = checkpoint::parse_flags(args, &["--db", "--root-pub", "--witness-url", "--export"])?;
+    let db = std::path::PathBuf::from(checkpoint::required_flag(&map, "--db")?);
+    let root_pub = checkpoint::required_flag(&map, "--root-pub")?;
+    let source = match (map.get("--witness-url"), map.get("--export")) {
+        (Some(url), None) => checkpoint::VerifySource::WitnessUrl(url.clone()),
+        (None, Some(file)) => checkpoint::VerifySource::ExportFile(std::path::PathBuf::from(file)),
+        _ => return Err("supply exactly one of --witness-url or --export".to_string()),
+    };
+    let outcome = checkpoint::verify_witness(&db, root_pub, source).await?;
+    println!(
+        "verify-witness: PASS store_id={} verified {} checkpoint(s), anchored rowid {}..={} through checkpoint_seq {}",
+        outcome.store_id,
+        outcome.checkpoint_count,
+        outcome.first_head_rowid,
+        outcome.last_head_rowid,
+        outcome.last_checkpoint_seq
+    );
+    Ok(())
 }
 
 /// `--session <id>` is optional; without it, commands use the latest session.

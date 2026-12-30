@@ -254,7 +254,8 @@ pub struct OnlineVerifyingKeys {
 }
 
 impl OnlineVerifyingKeys {
-    fn from_hex(ed_hex: &str, ml_hex: &str) -> Result<Self, PqError> {
+    /// Parse validated lowercase-hex Ed25519 and ML-DSA-65 public keys.
+    pub fn from_hex(ed_hex: &str, ml_hex: &str) -> Result<Self, PqError> {
         let ed_vec = decode_fixed("ed25519_pub", ed_hex, ML_DSA_ED25519_PK_LEN)?;
         let ed_arr: [u8; 32] = ed_vec
             .try_into()

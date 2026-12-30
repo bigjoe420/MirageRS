@@ -12,9 +12,40 @@
 //!
 //! Row checksums: legacy rows use FNV-1a 64 and newly appended rows use
 //! domain-separated SHA-256. Unkeyed per-row checksums are not a security
-//! MAC; write-access forgery resistance comes from the transactional rolling
-//! SHA-256 chain head (`store_identity.chain_head`) committed to by external
-//! checkpoints, not from any unkeyed per-row hash alone.
+//! MAC; a file-writer attacker can rewrite row content and recompute any
+//! unkeyed checksum. Write-access forgery resistance comes from the
+//! transactional rolling SHA-256 chain head (`store_identity.chain_head`)
+//! committed to by an external witness, not from any row hash alone.
+//!
+//! Witnessed checkpoint guarantees and residual limits (issue #39):
+//! - The rolling chain folds `(prev_chain_head, rowid, canonical_bytes)` in
+//!   the same `IMMEDIATE` insert transaction and starts from a `store_id`-
+//!   domain-separated genesis digest. `checkpoint_snapshot()` reads store id,
+//!   max rowid, and chain head in one read transaction; `chain_head_at()`
+//!   recomputes the chain directly from stored canonical row bytes so an
+//!   auditor does not have to trust the cached `chain_head` column.
+//! - When opt-in server push (`MIRAGE_CHECKPOINT_INTERVAL_SECS`) anchors a
+//!   prefix at an external `mirage-witness`, the witness signs the canonical
+//!   `CheckpointHead` with witness-held Ed25519 + ML-DSA-65 keys (strict AND
+//!   verification) bound to an offline SLH-DSA-SHA2-128s `RootCert`. Only
+//!   externally witnessed prefixes are protected against undetected row
+//!   rewrite, deletion, insertion, reordering, or rollback to an older file;
+//!   detection happens on offline `verify-witness` comparison, and the
+//!   monotonic witness ledger rejects conflicting positions (HTTP 409).
+//! - Residual window: rows written after the last successful checkpoint are
+//!   an un-witnessed tail, not externally anchored. Shorter intervals narrow
+//!   this window but never eliminate it, and witness/network outages extend
+//!   it (the server logs failures and never claims `witnessed` on failure).
+//! - Post-compromise fabrication: witnessing future candidate heads from a
+//!   compromised trap prevents rewriting witnessed history, not inventing
+//!   plausible new decoy traffic after compromise. Verification proves a
+//!   database matches the witnessed chain, not that new rows came from
+//!   unmodified software (no remote attestation or TPM counters here).
+//! - Custody and availability: offline SLH-DSA root compromise undermines all
+//!   issued certificates; keep the root key offline and verify against an
+//!   auditor-pinned root public key. Witness unavailability never blocks MCP
+//!   traffic, at the cost of an unanchored local tail. POSIX 0600 key files
+//!   do not provide equivalent confidentiality on Windows mounts.
 
 use crate::checkpoint::{genesis_chain_head, next_chain_head, sha256_hex, sha256_row_checksum};
 use std::collections::BTreeMap;
