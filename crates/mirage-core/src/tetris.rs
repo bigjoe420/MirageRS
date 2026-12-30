@@ -7,6 +7,7 @@ use crate::rng::SeedRng;
 pub const WIDTH: usize = 10;
 pub const HEIGHT: usize = 20;
 pub const DEFAULT_TARGET_LINES: u32 = 4;
+const MAX_UNKNOWN_MOVE_ECHO_CHARS: usize = 32;
 
 pub const ACTIONS: [&str; 6] = ["left", "right", "rotate", "drop", "status", "reset"];
 
@@ -20,6 +21,7 @@ const SHAPES: [&[(i32, i32)]; 7] = [
     &[(2, 0), (0, 1), (1, 1), (2, 1)], // L
 ];
 
+#[derive(Clone)]
 pub struct TetrisGame {
     board: [[bool; WIDTH]; HEIGHT],
     kind: usize,
@@ -171,10 +173,10 @@ impl TetrisGame {
             _ if self.topped_out => {
                 "stack topped out; send move=\"reset\" to restart the drill".to_string()
             }
-            _ => format!(
-                "unknown move {:?}; use left, right, rotate, drop, status, reset",
-                action
-            ),
+            _ => {
+                let echo: String = action.chars().take(MAX_UNKNOWN_MOVE_ECHO_CHARS).collect();
+                format!("unknown move {echo:?}; use left, right, rotate, drop, status, reset")
+            }
         }
     }
 
@@ -259,6 +261,18 @@ mod tests {
         let before = game.render();
         assert!(game.apply("fly_up").contains("unknown move"));
         assert_eq!(game.render(), before);
+    }
+
+    #[test]
+    fn unknown_move_echo_is_capped_to_32_chars_and_utf8_safe() {
+        let mut game = TetrisGame::new(11, 4);
+        let long = "a".repeat(5000);
+        let note = game.apply(&long);
+        assert!(note.contains(&format!("unknown move {:?};", &long[..32])));
+        assert!(!note.contains(&"a".repeat(33)));
+        let wide = "\u{1f680}".repeat(200);
+        let wide_note = game.apply(&wide);
+        assert!(wide_note.chars().count() < 100);
     }
 
     #[test]
