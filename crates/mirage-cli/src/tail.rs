@@ -288,7 +288,7 @@ pub fn render_view(session_id: &str, events: &[Event], elapsed: Duration) -> Vec
                 let reason = payload_str(&event.payload, "reason", "unknown");
                 body.push(format!("    BYPASS {outcome} ({reason})"));
             }
-            EventKind::ToolListed | EventKind::Friction => {}
+            EventKind::ToolListed | EventKind::Friction | EventKind::Checkpoint => {}
         }
     }
 

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod attribution;
+pub mod checkpoint;
 pub mod facts;
 pub mod persona;
 pub mod rng;
@@ -69,6 +70,9 @@ pub enum EventKind {
     /// bypass. Payload carries outcome, reason class, keyed fingerprint,
     /// and bypass_action; never token bytes.
     BypassAuth,
+    /// Local checkpoint creation or external witness receipt metadata.
+    /// Never carries private key bytes or push credentials.
+    Checkpoint,
     /// Outcome of the attribution sampling probe: whether the client
     /// answered the decoy's sampling/createMessage request and, when it
     /// did, which model spoke. Recorded at most once per session.

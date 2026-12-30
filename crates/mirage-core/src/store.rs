@@ -10,10 +10,13 @@
 //! - Reads verify every checksum; a tampered row is an error, not a
 //!   silently skipped record.
 //!
-//! The checksum is FNV-1a 64, an integrity checksum against corruption and
-//! accidental edits. It is not a security MAC; the threat model for the
-//! log is operator-side integrity, not an adversary with write access.
+//! Row checksums: legacy rows use FNV-1a 64 and newly appended rows use
+//! domain-separated SHA-256. Unkeyed per-row checksums are not a security
+//! MAC; write-access forgery resistance comes from the transactional rolling
+//! SHA-256 chain head (`store_identity.chain_head`) committed to by external
+//! checkpoints, not from any unkeyed per-row hash alone.
 
+use crate::checkpoint::{genesis_chain_head, next_chain_head, sha256_hex, sha256_row_checksum};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
@@ -27,6 +30,17 @@ use crate::{canonical_bytes, Event, EventKind, SCHEMA_VERSION};
 pub struct CollectionWatermark {
     pub rowid: u64,
     pub session_seq: BTreeMap<String, u64>,
+}
+
+/// Atomic content commitment captured in one read transaction. Unlike
+/// `CollectionWatermark` (positional maxima only), `chain_head` commits to
+/// the canonical bytes and physical row order of every row up to `head_rowid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointSnapshot {
+    pub store_id: String,
+    pub head_rowid: u64,
+    pub chain_head: String,
+    pub watermark: CollectionWatermark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +186,7 @@ impl EventStore {
         )
     }
 
-    fn init(conn: Connection, limits: StoreLimits) -> Result<Self, StoreError> {
+    fn init(mut conn: Connection, limits: StoreLimits) -> Result<Self, StoreError> {
         // The HTTP transport opens one connection per wire session, so
         // several connections can write the same log file concurrently.
         // A short busy timeout turns a transient writer collision into a
@@ -180,6 +194,7 @@ impl EventStore {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(sqlite_err)?;
         conn.execute_batch(SCHEMA).map_err(sqlite_err)?;
+        migrate_schema(&mut conn)?;
         let page_size: u64 = conn
             .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
             .map_err(sqlite_err)?
@@ -256,7 +271,7 @@ impl EventStore {
             payload,
         };
         let canonical = canonical_bytes(&event);
-        let sum = checksum(&canonical);
+        let sum = sha256_row_checksum(&canonical);
         let kind_str = serde_json::to_value(&event.kind)
             .map_err(|e| StoreError::Sqlite(format!("event kind encoding failed: {e}")))?
             .as_str()
@@ -264,8 +279,8 @@ impl EventStore {
             .to_string();
 
         tx.execute(
-            "INSERT INTO events (session_id, seq, schema_version, kind, canonical, checksum)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO events (session_id, seq, schema_version, kind, canonical, checksum, hash_alg)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'sha256')",
             params![
                 session_id,
                 next_seq_sql,
@@ -274,6 +289,24 @@ impl EventStore {
                 canonical,
                 sum,
             ],
+        )
+        .map_err(|error| sqlite_write_err(error, database_limit))?;
+        let inserted_rowid = u64::try_from(tx.last_insert_rowid())
+            .map_err(|_| StoreError::Sqlite("inserted rowid is negative".to_string()))?;
+        let (store_id, prev_blob): (String, Option<Vec<u8>>) = tx
+            .query_row(
+                "SELECT store_id, chain_head FROM store_identity WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| sqlite_write_err(error, database_limit))?;
+        let prev_chain = prev_blob
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .unwrap_or_else(|| genesis_chain_head(&store_id));
+        let next_chain = next_chain_head(&prev_chain, inserted_rowid, &canonical);
+        tx.execute(
+            "UPDATE store_identity SET chain_head = ?1 WHERE singleton = 1",
+            params![next_chain.as_slice()],
         )
         .map_err(|error| sqlite_write_err(error, database_limit))?;
         tx.commit()
@@ -310,6 +343,86 @@ impl EventStore {
         Ok(CollectionWatermark { rowid, session_seq })
     }
 
+    /// Read store id, high-water rowid, and rolling chain head from one
+    /// consistent read transaction for checkpoint signing.
+    pub fn checkpoint_snapshot(&self) -> Result<CheckpointSnapshot, StoreError> {
+        let tx = self.conn.unchecked_transaction().map_err(sqlite_err)?;
+        let (store_id, chain_blob): (String, Vec<u8>) = tx
+            .query_row(
+                "SELECT store_id, chain_head FROM store_identity WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(sqlite_err)?;
+        if chain_blob.len() != 32 {
+            return Err(StoreError::Sqlite(
+                "store chain head is uninitialized".to_string(),
+            ));
+        }
+        let rowid: u64 = tx
+            .query_row("SELECT COALESCE(MAX(rowid), 0) FROM events", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(sqlite_err)?
+            .try_into()
+            .map_err(|_| StoreError::Sqlite("event rowid is negative".to_string()))?;
+        let mut statement = tx
+            .prepare("SELECT session_id, MAX(seq) FROM events GROUP BY session_id")
+            .map_err(sqlite_err)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(sqlite_err)?;
+        let mut session_seq = BTreeMap::new();
+        for row in rows {
+            let (session_id, seq) = row.map_err(sqlite_err)?;
+            let seq = u64::try_from(seq)
+                .map_err(|_| StoreError::Sqlite("event sequence is negative".to_string()))?;
+            session_seq.insert(session_id, seq);
+        }
+        Ok(CheckpointSnapshot {
+            store_id,
+            head_rowid: rowid,
+            chain_head: sha256_hex(&chain_blob),
+            watermark: CollectionWatermark { rowid, session_seq },
+        })
+    }
+
+    /// Recompute the rolling chain head over stored canonical row bytes up to
+    /// `max_rowid` (inclusive), ordered by `rowid`. Reads raw stored bytes on
+    /// purpose so auditors can compare this value against a witnessed head
+    /// even when an attacker recomputed per-row checksums on altered content.
+    pub fn chain_head_at(&self, max_rowid: u64) -> Result<String, StoreError> {
+        let store_id: String = self
+            .conn
+            .query_row(
+                "SELECT store_id FROM store_identity WHERE singleton = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(sqlite_err)?;
+        let max_bound = i64::try_from(max_rowid)
+            .map_err(|_| StoreError::Sqlite("max_rowid exceeds SQLite capacity".to_string()))?;
+        let mut chain = genesis_chain_head(&store_id);
+        let mut statement = self
+            .conn
+            .prepare("SELECT rowid, canonical FROM events WHERE rowid <= ?1 ORDER BY rowid ASC")
+            .map_err(sqlite_err)?;
+        let rows = statement
+            .query_map(params![max_bound], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(sqlite_err)?;
+        for row in rows {
+            let (rowid, canonical) = row.map_err(sqlite_err)?;
+            let rowid = u64::try_from(rowid)
+                .map_err(|_| StoreError::Sqlite("event rowid is negative".to_string()))?;
+            chain = next_chain_head(&chain, rowid, &canonical);
+        }
+        Ok(sha256_hex(&chain))
+    }
+
     /// Read only events appended after a baseline, rejecting corruption and gaps.
     pub fn verified_events_after(
         &self,
@@ -320,7 +433,7 @@ impl EventStore {
         let mut statement = self
             .conn
             .prepare(
-                "SELECT session_id, seq, canonical, checksum FROM events
+                "SELECT session_id, seq, canonical, checksum, hash_alg FROM events
                  WHERE rowid > ?1 ORDER BY rowid",
             )
             .map_err(sqlite_err)?;
@@ -331,13 +444,15 @@ impl EventStore {
                     row.get::<_, i64>(1)?,
                     row.get::<_, Vec<u8>>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })
             .map_err(sqlite_err)?;
         let mut expected = watermark.session_seq.clone();
         let mut events = Vec::new();
         for row in rows {
-            let (stored_session, stored_seq, canonical, stored_sum) = row.map_err(sqlite_err)?;
+            let (stored_session, stored_seq, canonical, stored_sum, hash_alg) =
+                row.map_err(sqlite_err)?;
             let seq = u64::try_from(stored_seq)
                 .map_err(|_| StoreError::Sqlite("event sequence is negative".to_string()))?;
             let next = expected.get(&stored_session).copied().unwrap_or(0) + 1;
@@ -346,7 +461,12 @@ impl EventStore {
                     "event sequence gap in session '{stored_session}': expected {next}, found {seq}"
                 )));
             }
-            let computed = checksum(&canonical);
+            let computed =
+                row_checksum_for_alg(&hash_alg, &canonical).ok_or_else(|| StoreError::Decode {
+                    session_id: stored_session.clone(),
+                    seq,
+                    reason: format!("unsupported row checksum algorithm '{hash_alg}'"),
+                })?;
             if computed != stored_sum {
                 return Err(StoreError::ChecksumMismatch {
                     session_id: stored_session,
@@ -412,10 +532,10 @@ impl EventStore {
             })
             .transpose()?;
         let sql = if fetch_limit.is_some() {
-            "SELECT seq, canonical, checksum FROM events
+            "SELECT seq, canonical, checksum, hash_alg FROM events
              WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?2"
         } else {
-            "SELECT seq, canonical, checksum FROM events
+            "SELECT seq, canonical, checksum, hash_alg FROM events
              WHERE session_id = ?1 ORDER BY seq ASC"
         };
         let mut stmt = self.conn.prepare(sql).map_err(sqlite_err)?;
@@ -424,6 +544,7 @@ impl EventStore {
                 row.get::<_, i64>(0)? as u64,
                 row.get::<_, Vec<u8>>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
             ))
         };
         let rows = if let Some(fetch_limit) = fetch_limit {
@@ -435,8 +556,13 @@ impl EventStore {
 
         let mut events = Vec::new();
         for row in rows {
-            let (seq, canonical, stored_sum) = row.map_err(sqlite_err)?;
-            let computed = checksum(&canonical);
+            let (seq, canonical, stored_sum, hash_alg) = row.map_err(sqlite_err)?;
+            let computed =
+                row_checksum_for_alg(&hash_alg, &canonical).ok_or_else(|| StoreError::Decode {
+                    session_id: session_id.to_string(),
+                    seq,
+                    reason: format!("unsupported row checksum algorithm '{hash_alg}'"),
+                })?;
             if computed != stored_sum {
                 return Err(StoreError::ChecksumMismatch {
                     session_id: session_id.to_string(),
@@ -538,6 +664,82 @@ impl EventStore {
         }
         Ok(facts)
     }
+}
+
+fn row_checksum_for_alg(hash_alg: &str, canonical: &[u8]) -> Option<String> {
+    match hash_alg {
+        "fnv1a64" => Some(checksum(canonical)),
+        "sha256" => Some(sha256_row_checksum(canonical)),
+        _ => None,
+    }
+}
+
+fn table_has_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, StoreError> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sqlite_err)?;
+    for row in rows {
+        if row.map_err(sqlite_err)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Additive migrations only: existing rows keep their original FNV-1a
+/// checksum and canonical bytes. Chain head is backfilled over all stored
+/// rows in rowid order so pre-upgrade history is inside the same commitment.
+fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction().map_err(sqlite_err)?;
+    if !table_has_column(&tx, "events", "hash_alg")? {
+        tx.execute(
+            "ALTER TABLE events ADD COLUMN hash_alg TEXT NOT NULL DEFAULT 'fnv1a64'",
+            [],
+        )
+        .map_err(sqlite_err)?;
+    }
+    if !table_has_column(&tx, "store_identity", "chain_head")? {
+        tx.execute("ALTER TABLE store_identity ADD COLUMN chain_head BLOB", [])
+            .map_err(sqlite_err)?;
+    }
+    let (store_id, chain_blob): (String, Option<Vec<u8>>) = tx
+        .query_row(
+            "SELECT store_id, chain_head FROM store_identity WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(sqlite_err)?;
+    if chain_blob.as_ref().is_none_or(|bytes| bytes.len() != 32) {
+        let mut chain = genesis_chain_head(&store_id);
+        {
+            let mut stmt = tx
+                .prepare("SELECT rowid, canonical FROM events ORDER BY rowid ASC")
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(sqlite_err)?;
+            for row in rows {
+                let (rowid, canonical) = row.map_err(sqlite_err)?;
+                let rowid = u64::try_from(rowid)
+                    .map_err(|_| StoreError::Sqlite("event rowid is negative".to_string()))?;
+                chain = next_chain_head(&chain, rowid, &canonical);
+            }
+        }
+        tx.execute(
+            "UPDATE store_identity SET chain_head = ?1 WHERE singleton = 1",
+            params![chain.as_slice()],
+        )
+        .map_err(sqlite_err)?;
+    }
+    tx.commit().map_err(sqlite_err)
 }
 
 fn sqlite_err(e: rusqlite::Error) -> StoreError {
@@ -905,5 +1107,146 @@ mod tests {
         assert_eq!(a, checksum(b"mirage"));
         assert_ne!(a, checksum(b"miragf"));
         assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn legacy_fnv_database_migrates_and_chains_both_old_and_new_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "mirage-legacy-chain-migrate-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE events (
+                    session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                    schema_version INTEGER NOT NULL, kind TEXT NOT NULL,
+                    canonical BLOB NOT NULL, checksum TEXT NOT NULL,
+                    PRIMARY KEY (session_id, seq)
+                 );
+                 CREATE TABLE store_identity (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    store_id TEXT NOT NULL CHECK (length(store_id) = 32)
+                 );
+                 INSERT INTO store_identity (singleton, store_id)
+                 VALUES (1, '0123456789abcdef0123456789abcdef');",
+            )
+            .expect("legacy schema");
+            let legacy = Event {
+                schema_version: 1,
+                seq: 1,
+                session_id: "old".to_string(),
+                kind: EventKind::ToolResult,
+                payload: serde_json::json!({"legacy": true}),
+            };
+            let canonical = canonical_bytes(&legacy);
+            let legacy_sum = checksum(&canonical);
+            conn.execute(
+                "INSERT INTO events (session_id, seq, schema_version, kind, canonical, checksum)
+                 VALUES ('old', 1, 1, 'tool_result', ?1, ?2)",
+                params![canonical, legacy_sum],
+            )
+            .expect("legacy row");
+        }
+        let mut store = EventStore::open(&path).expect("migrated open");
+        assert_eq!(
+            store.session_events("old").expect("legacy read").len(),
+            1,
+            "legacy FNV row still verifies"
+        );
+        store
+            .append("new", EventKind::ToolCalled, serde_json::json!({"a": 1}))
+            .expect("append sha256 row");
+        let alg: String = store
+            .conn
+            .query_row(
+                "SELECT hash_alg FROM events WHERE session_id = 'new'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("hash alg column");
+        assert_eq!(alg, "sha256");
+        let old_alg: String = store
+            .conn
+            .query_row(
+                "SELECT hash_alg FROM events WHERE session_id = 'old'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("legacy hash alg column");
+        assert_eq!(old_alg, "fnv1a64");
+        let snap = store.checkpoint_snapshot().expect("snapshot");
+        assert_eq!(snap.head_rowid, 2);
+        assert_eq!(
+            snap.chain_head,
+            store.chain_head_at(2).expect("recompute chain")
+        );
+        assert_ne!(
+            snap.chain_head,
+            store.chain_head_at(1).expect("prefix chain")
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rewriting_earlier_row_with_recomputed_checksum_breaks_chain_not_naive_read() {
+        let mut store = EventStore::open_in_memory().expect("store");
+        for i in 0..5u32 {
+            store
+                .append("s", EventKind::ToolCalled, serde_json::json!({"turn": i}))
+                .expect("append");
+        }
+        let before = store.checkpoint_snapshot().expect("before snapshot");
+        assert_eq!(
+            before.chain_head,
+            store.chain_head_at(5).expect("chain match")
+        );
+
+        let forged = Event {
+            schema_version: SCHEMA_VERSION,
+            seq: 2,
+            session_id: "s".to_string(),
+            kind: EventKind::ToolCalled,
+            payload: serde_json::json!({"turn": 999, "rewritten": true}),
+        };
+        let forged_canonical = canonical_bytes(&forged);
+        let forged_sum = sha256_row_checksum(&forged_canonical);
+        store
+            .conn
+            .execute(
+                "UPDATE events SET canonical = ?1, checksum = ?2
+                 WHERE session_id = 's' AND seq = 2",
+                params![forged_canonical, forged_sum],
+            )
+            .expect("write-capable rewrite with valid checksum");
+
+        // Unkeyed per-row verification alone is fooled by the rehash...
+        assert_eq!(store.session_events("s").expect("per-row read").len(), 5);
+        // ...while the content-committing chain head changes.
+        let after_chain = store
+            .chain_head_at(before.head_rowid)
+            .expect("recomputed chain");
+        assert_ne!(after_chain, before.chain_head);
+    }
+
+    #[test]
+    fn checkpoint_snapshot_and_chain_head_at_track_prefix_boundaries() {
+        let mut store = EventStore::open_in_memory().expect("store");
+        let empty = store.checkpoint_snapshot().expect("empty snapshot");
+        assert_eq!(empty.head_rowid, 0);
+        for i in 0..3 {
+            store
+                .append("s", EventKind::ToolListed, serde_json::json!({"i": i}))
+                .expect("append");
+        }
+        let full = store.checkpoint_snapshot().expect("full snapshot");
+        assert_eq!(full.head_rowid, 3);
+        assert_eq!(full.chain_head, store.chain_head_at(3).expect("chain at 3"));
+        assert_eq!(
+            store.chain_head_at(0).expect("chain at 0"),
+            empty.chain_head
+        );
     }
 }
