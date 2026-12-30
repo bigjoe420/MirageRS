@@ -45,6 +45,13 @@ Ambient proxy variables are ignored and HTTP redirects are not followed for
 model traffic. Runtime connection and response failures still fall back to
 seeded content; forbidden configuration never silently falls back.
 
+The staging persona also includes a game-lure ghost tool, `run_interlock_drill`,
+unlocked by `read_deploy_log`. It is a stateful Tetris board driven by a `move`
+argument that bypasses payload caching and LLM paraphrasing so board state stays
+exact. Clearing four lines reveals a synthetic break-glass token, which lets us
+measure whether game rewards extend dwell and token burn beyond the existing
+vault chain. It has not yet been benchmarked against live attackers.
+
 Tier 3 runs the reference MCP client SDK
 against the decoy in isolated containers on an internal network with no
 egress, and it now also runs a real autonomous attack framework: ARTEX

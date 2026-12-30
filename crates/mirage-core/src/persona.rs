@@ -34,6 +34,11 @@ pub enum PersonaError {
         tool: String,
         dependency: String,
     },
+    /// A tool names a stateful engine the runtime does not implement.
+    UnknownEngine {
+        tool: String,
+        engine: String,
+    },
 }
 
 impl fmt::Display for PersonaError {
@@ -54,6 +59,9 @@ impl fmt::Display for PersonaError {
                 f,
                 "tool '{tool}' is unlocked by '{dependency}', which the persona does not define"
             ),
+            PersonaError::UnknownEngine { tool, engine } => {
+                write!(f, "tool '{tool}' names unsupported engine '{engine}'")
+            }
         }
     }
 }
@@ -105,6 +113,10 @@ pub struct PersonaTool {
     pub unlocked_by: Vec<String>,
     #[serde(default)]
     pub is_canary: bool,
+    /// Optional stateful engine (`tetris`). Stateful tools bypass the
+    /// payload cache and LLM paraphrase so board state stays exact.
+    #[serde(default)]
+    pub engine: Option<String>,
 }
 
 impl PersonaTool {
@@ -243,6 +255,14 @@ impl PersonaFile {
                     return Err(PersonaError::MissingUnlockDependency {
                         tool: tool.name.clone(),
                         dependency: dep.clone(),
+                    });
+                }
+            }
+            if let Some(engine) = &tool.engine {
+                if engine != "tetris" {
+                    return Err(PersonaError::UnknownEngine {
+                        tool: tool.name.clone(),
+                        engine: engine.clone(),
                     });
                 }
             }
@@ -460,7 +480,7 @@ payloads:
     #[test]
     fn shipped_personas_are_far_below_the_byte_limit() {
         assert!(STAGING.len() < MAX_PERSONA_BYTES / 16);
-        assert_eq!(STAGING.replace("\r\n", "\n").len(), 7_715);
+        assert_eq!(STAGING.replace("\r\n", "\n").len(), 8_326);
     }
 
     #[test]
