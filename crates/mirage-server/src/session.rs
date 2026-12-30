@@ -1504,6 +1504,7 @@ mod tests {
                     kind TEXT NOT NULL,
                     canonical BLOB NOT NULL,
                     checksum TEXT NOT NULL,
+                    hash_alg TEXT NOT NULL DEFAULT 'sha256',
                     PRIMARY KEY (session_id, seq)
                 );",
             )
