@@ -4,6 +4,9 @@ use crate::{HttpReply, HttpRequest, WitnessState, MAX_BODY_BYTES, MAX_HEADER_BYT
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+
+const MAX_BLOCKING_WORKERS: usize = 8;
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
@@ -43,17 +46,27 @@ async fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReply> 
     let mut lines = header_text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("").to_string();
-    if method.is_empty() || path.is_empty() {
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if method.is_empty()
+        || path.is_empty()
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || parts.next().is_some()
+    {
         return Err(plain_error(400, "bad_request_line"));
     }
+    let method = method.to_string();
+    let path = path.to_string();
     let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines.filter(|l| !l.is_empty()) {
         let Some((name, value)) = line.split_once(':') else {
             return Err(plain_error(400, "bad_header"));
         };
         headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+    if headers.iter().any(|(name, _)| name == "transfer-encoding") {
+        return Err(plain_error(400, "unsupported_transfer_encoding"));
     }
     let content_lengths: Vec<&str> = headers
         .iter()
@@ -125,7 +138,11 @@ async fn write_reply(stream: &mut TcpStream, reply: &HttpReply) {
     let _ = stream.shutdown().await;
 }
 
-pub async fn serve_connection(mut stream: TcpStream, state: Arc<WitnessState>) {
+pub async fn serve_connection(
+    mut stream: TcpStream,
+    state: Arc<WitnessState>,
+    blocking_workers: Arc<Semaphore>,
+) {
     let io = async {
         let req = match read_request(&mut stream).await {
             Ok(req) => req,
@@ -134,7 +151,25 @@ pub async fn serve_connection(mut stream: TcpStream, state: Arc<WitnessState>) {
                 return;
             }
         };
-        let reply = state.handle(&req);
+        let permit = match blocking_workers.acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                write_reply(
+                    &mut stream,
+                    &plain_error(500, "blocking_worker_unavailable"),
+                )
+                .await;
+                return;
+            }
+        };
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            state.handle(&req)
+        });
+        let reply = match worker.await {
+            Ok(reply) => reply,
+            Err(_) => plain_error(500, "blocking_worker_failed"),
+        };
         write_reply(&mut stream, &reply).await;
     };
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), io).await;
@@ -142,12 +177,63 @@ pub async fn serve_connection(mut stream: TcpStream, state: Arc<WitnessState>) {
 
 /// Serve until the listener closes or the task is aborted by its owner.
 pub async fn serve_listener(listener: TcpListener, state: Arc<WitnessState>) {
+    let blocking_workers = Arc::new(Semaphore::new(MAX_BLOCKING_WORKERS));
     loop {
         if let Ok((stream, _)) = listener.accept().await {
             let state = Arc::clone(&state);
-            tokio::spawn(serve_connection(stream, state));
+            let blocking_workers = Arc::clone(&blocking_workers);
+            tokio::spawn(serve_connection(stream, state, blocking_workers));
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn parse_raw(request: &'static [u8]) -> Result<HttpRequest, HttpReply> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream.write_all(request).await.expect("write request");
+            stream.shutdown().await.expect("shutdown");
+        });
+        let (mut server, _) = listener.accept().await.expect("accept");
+        let parsed = read_request(&mut server).await;
+        client.await.expect("client task");
+        parsed
+    }
+
+    #[tokio::test]
+    async fn rejects_transfer_encoding_instead_of_guessing_body_framing() {
+        let error = match parse_raw(
+            b"POST /v1/checkpoints HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await
+        {
+            Ok(_) => panic!("transfer encoding must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status, 400);
+        assert!(error.body.contains("unsupported_transfer_encoding"));
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_request_lines_and_unsupported_versions() {
+        for request in [
+            &b"GET /v1/head HTTP/1.1 extra\r\nHost: localhost\r\n\r\n"[..],
+            &b"GET /v1/head HTTP/2.0\r\nHost: localhost\r\n\r\n"[..],
+            &b"GET /v1/head\r\nHost: localhost\r\n\r\n"[..],
+        ] {
+            let error = match parse_raw(request).await {
+                Ok(_) => panic!("malformed request line must be rejected"),
+                Err(error) => error,
+            };
+            assert_eq!(error.status, 400);
+            assert!(error.body.contains("bad_request_line"));
         }
     }
 }
