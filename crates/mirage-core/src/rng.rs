@@ -4,6 +4,7 @@
 //! responses. xorshift64*, small and good enough for deception variety.
 
 /// Deterministic PRNG seeded once per session.
+#[derive(Clone)]
 pub struct SeedRng {
     state: u64,
 }
