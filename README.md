@@ -84,6 +84,16 @@ trusted from the cached column. Exact residual limits remain:
   decoy traffic. An audit proves the exported database matches the witnessed
   chain, not that post-compromise rows were produced by unmodified software
   (remote attestation and TPM monotonic counters are out of scope).
+- Push-token compromise and ledger-tip poisoning: the static push token is
+  configured on the decoy host, so a decoy compromise may expose it. A token
+  holder can front-run the next `checkpoint_seq` with an arbitrary `chain_head`
+  or a very large `head_rowid`. This cannot overwrite an existing signed
+  position, but it can poison future anchoring and halt legitimate auto-push.
+  Rotating the token does not remove an already-witnessed malicious entry.
+  Preserve the ledger as incident evidence and follow an explicit operator
+  recovery procedure; never delete, overwrite, or roll back the ledger merely
+  to resume pushing. Offline audit against the original authentic ledger still
+  detects a decoy database that does not match its witnessed prefixes.
 - Key custody: compromise of the offline SLH-DSA root key undermines all
   downstream certificates. Keep `root-secret.hex` on an offline operator
   machine; `checkpoint-cert-issue` signs from exported online public keys so
@@ -93,6 +103,24 @@ trusted from the cached column. Exact residual limits remain:
   request threads and online witness signing uses Ed25519 plus ML-DSA-65.
 
 Operator workflow:
+
+The witness listener is loopback-only. For a second physical host, keep
+`MIRAGE_WITNESS_LISTEN=127.0.0.1:9787` on the witness and create an SSH local
+forward on the decoy host:
+
+```bash
+ssh -N -L 127.0.0.1:9787:127.0.0.1:9787 witness-operator@witness-host
+```
+
+While that authenticated encrypted tunnel is running, configure the decoy with
+`MIRAGE_WITNESS_URL=http://127.0.0.1:9787/v1/checkpoints`; no
+`MIRAGE_WITNESS_ALLOWED_URL` exception is needed. An auditor on another machine
+can create the same local forward before using `--witness-url
+http://127.0.0.1:9787`. WireGuard or an HTTPS reverse proxy with equivalent
+network restrictions is an alternative. Never send the Bearer push token over
+plain HTTP across an untrusted network. `GET /v1/head` and `GET
+/v1/checkpoints` are intentionally unauthenticated, so tunnel and proxy access
+controls also determine who can read witnessed checkpoint metadata.
 
 ```bash
 # Offline machine: writes root-secret.hex (0600), root-pub.hex, online-keys.json,
