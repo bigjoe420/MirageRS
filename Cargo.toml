@@ -5,6 +5,7 @@ resolver = "2"
 members = [
     "crates/mirage-core",
     "crates/mirage-pq",
+    "crates/mirage-witness",
     "crates/mirage-server",
     "crates/mirage-llm",
     "crates/mirage-cli",
@@ -46,6 +47,7 @@ crossterm = { version = "0.29" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "sync", "time", "process"] }
 
 mirage-core = { path = "crates/mirage-core" }
+mirage-pq = { path = "crates/mirage-pq" }
 
 # Security pass (KIMI.md IV), 2026-12-30: pure-Rust signature crates for offline
 # SLH-DSA root certificates and witness-held Ed25519 + ML-DSA-65 checkpoint

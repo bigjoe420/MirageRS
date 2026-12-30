@@ -928,6 +928,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mirage-witness"
+version = "0.1.0"
+dependencies = [
+ "mirage-core",
+ "mirage-pq",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+]
+
+[[package]]
 name = "ml-dsa"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

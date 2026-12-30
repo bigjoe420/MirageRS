@@ -1,0 +1,16 @@
+[package]
+name = "mirage-witness"
+version = "0.1.0"
+edition = "2021"
+description = "External monotonic dual-signing witness for MirageRS checkpoints"
+license = "MIT"
+
+[dependencies]
+mirage-core.workspace = true
+mirage-pq.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+subtle.workspace = true
