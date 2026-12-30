@@ -4,6 +4,7 @@
 //! The binary in src/main.rs is a thin transport layer (stdio and
 //! streamable HTTP) over this.
 
+pub mod bypass;
 pub mod http;
 pub mod rpc;
 pub mod session;

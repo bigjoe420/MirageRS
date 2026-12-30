@@ -65,6 +65,10 @@ pub enum EventKind {
     Friction,
     /// The attacker exfiltrated a canary payload.
     CanaryTripped,
+    /// Authentication decision for the optional trusted-agent HTTP
+    /// bypass. Payload carries outcome, reason class, keyed fingerprint,
+    /// and bypass_action; never token bytes.
+    BypassAuth,
     /// Outcome of the attribution sampling probe: whether the client
     /// answered the decoy's sampling/createMessage request and, when it
     /// did, which model spoke. Recorded at most once per session.
