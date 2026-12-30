@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mirage_core::checkpoint::{
@@ -275,7 +275,7 @@ impl CheckpointWorker {
     /// Run one coalesced checkpoint cycle. At most one HTTP request is in
     /// flight inside a cycle and the background loop skips missed ticks, so
     /// slow witnesses never queue unbounded work.
-    pub async fn step(&mut self, snapshot: CheckpointSnapshot) -> CheckpointStep {
+    pub async fn step(&mut self, snapshot: CheckpointSnapshot, db_path: &Path) -> CheckpointStep {
         if self.halted {
             return CheckpointStep::Halted {
                 reason: "auto-push already halted".to_string(),
@@ -318,6 +318,28 @@ impl CheckpointWorker {
                     return self.halt(&format!(
                         "local database rollback detected: local head_rowid {} is below witness head_rowid {}",
                         snapshot.head_rowid, prev.head_rowid
+                    ));
+                }
+                let audit_store = match EventStore::open(db_path) {
+                    Ok(store) => store,
+                    Err(e) => {
+                        let reason = format!("witnessed prefix store reopen failed: {e}");
+                        self.log_throttled(&reason);
+                        return CheckpointStep::Unwitnessed { reason };
+                    }
+                };
+                let witnessed_chain = match audit_store.chain_head_at(prev.head_rowid) {
+                    Ok(chain_head) => chain_head,
+                    Err(e) => {
+                        let reason = format!("witnessed prefix recomputation failed: {e}");
+                        self.log_throttled(&reason);
+                        return CheckpointStep::Unwitnessed { reason };
+                    }
+                };
+                if witnessed_chain != prev.chain_head {
+                    return self.halt(&format!(
+                        "local database divergence detected at witnessed head_rowid {}",
+                        prev.head_rowid
                     ));
                 }
                 if snapshot.head_rowid == prev.head_rowid {
@@ -462,7 +484,7 @@ pub async fn run_checkpoint_scheduler(
         ticker.tick().await;
         match store.checkpoint_snapshot() {
             Ok(snapshot) => {
-                let _ = worker.step(snapshot).await;
+                let _ = worker.step(snapshot, &db_path).await;
             }
             Err(e) => {
                 eprintln!("mirage-server: checkpoint local snapshot failed: {e}");

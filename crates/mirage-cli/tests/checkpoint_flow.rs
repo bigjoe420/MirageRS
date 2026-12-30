@@ -218,7 +218,7 @@ async fn cli_keygen_cert_audit_rewrite_rollback_and_hygiene() {
     .expect("enabled");
     let mut worker = CheckpointWorker::new(cfg).expect("worker");
     let s1 = worker
-        .step(store.checkpoint_snapshot().expect("snap1"))
+        .step(store.checkpoint_snapshot().expect("snap1"), &decoy_db)
         .await;
     assert_eq!(
         s1,
@@ -242,7 +242,7 @@ async fn cli_keygen_cert_audit_rewrite_rollback_and_hygiene() {
             .expect("append more");
     }
     let s2 = worker
-        .step(store.checkpoint_snapshot().expect("snap2"))
+        .step(store.checkpoint_snapshot().expect("snap2"), &decoy_db)
         .await;
     assert_eq!(
         s2,
