@@ -12,12 +12,23 @@ across turns, and every session is recorded for analysis. The goal is to
 hold the attacker, measure the hold, and collect low-confidence, spoofable
 attribution telemetry.
 
-**Security boundary:** MirageRS currently has no trusted-client allowlist or
+**Security boundary:** By default MirageRS has no trusted-client allowlist or
 bypass and cannot distinguish a legitimate internal agent from a scanner. Do
-not point production or other trusted agents at the decoy. Any future bypass
-must fail closed, record every authentication decision and bypass use in the
-audit log, and use privileged, rotatable credentials; a stolen bypass
-credential would let an attacker skip the deception.
+not point production or other trusted agents at the decoy. Operators can
+optionally enable an HTTP-only trusted-agent bypass by setting
+`MIRAGE_BYPASS_TOKEN` (at least 32 random ASCII characters; see `.env.example`).
+It never applies to stdio. A request to `/mcp` with a valid
+`Authorization: Bearer` credential receives a fixed local pass-through result
+rather than decoy content; it is never proxied to a real upstream service. A
+stolen bypass credential lets its holder skip deception, so credentials must
+be privileged, high entropy, and rotated on restart (an optional
+`MIRAGE_BYPASS_TOKEN_PREVIOUS` overlap is bounded by
+`MIRAGE_BYPASS_PREVIOUS_TTL_SECS`). Missing, malformed, duplicate, or invalid
+credentials take the normal decoy path with the same wire shape, Host/Origin
+checks, and friction behavior. Bypass rights are verified per request and are
+never inherited from `Mcp-Session-Id` alone. Every grant and rejection is
+written to the checksummed event log without token bytes; if recording that
+audit entry fails, the server refuses pass-through.
 
 ## Current status
 

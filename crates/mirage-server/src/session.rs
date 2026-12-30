@@ -430,6 +430,28 @@ impl Session {
         &self.session_id
     }
 
+    /// Record a trusted-agent bypass authentication decision in the same
+    /// sequence-numbered, checksummed event log as decoy traffic. Never
+    /// records token bytes. Bypass-granted requests skip `handle_line`,
+    /// so decoy turn counters and canary state stay untouched.
+    pub fn record_bypass_decision(
+        &mut self,
+        granted: bool,
+        reason: &str,
+        fingerprint: Option<&str>,
+    ) {
+        self.ensure_started();
+        self.record(
+            EventKind::BypassAuth,
+            serde_json::json!({
+                "outcome": if granted { "granted" } else { "rejected" },
+                "reason": reason,
+                "key_fingerprint": fingerprint,
+                "bypass_action": if granted { "pass_through" } else { "none" },
+            }),
+        );
+    }
+
     /// Whether any event append has failed. This is intentionally sticky:
     /// later successful writes cannot restore missing evidence.
     pub fn recording_failed(&self) -> bool {

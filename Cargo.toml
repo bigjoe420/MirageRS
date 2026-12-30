@@ -17,6 +17,17 @@ serde_json = "1"
 serde-saphyr = { version = "=3.0.0", default-features = false, features = ["deserialize"] }
 # OS-backed randomness is used only for transport credentials, never world replay.
 getrandom = "0.4"
+# Security pass (KIMI.md IV), 2026-12-29: hmac + sha2 (RustCrypto) are pure
+# Rust with no build-time or runtime network access and no C toolchain
+# surface. Transitive weight is the standard small RustCrypto closure
+# (digest, crypto-common, block-buffer, cpufeatures, generic-array,
+# typenum, version_check). Used solely for fixed-size HMAC token digests
+# and keyed audit fingerprints for the optional trusted-agent bypass.
+# subtle is the RustCrypto constant-time comparison primitive (zero
+# dependencies, pure Rust, no network surface).
+subtle = "2"
+hmac = "0.12"
+sha2 = "0.10"
 # Security pass (KIMI.md IV), 2026-12-20: rusqlite with bundled SQLite. No
 # network access added; the bundled C source is the well-audited SQLite
 # amalgamation, so no supply-chain surface beyond the crate itself.

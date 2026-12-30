@@ -269,7 +269,7 @@ async fn run_simulate() -> ExitCode {
                 );
                 println!("depth at first unlock: {}", depth.unwrap_or(0));
             }
-            EventKind::Friction => {}
+            EventKind::Friction | EventKind::BypassAuth => {}
             EventKind::SamplingProbed => {
                 let outcome = event
                     .payload

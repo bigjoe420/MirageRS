@@ -168,6 +168,18 @@ pub async fn run(
     seed_label: String,
     llm: Option<LlmConfig>,
 ) -> Result<(), String> {
+    let bypass = crate::bypass::BypassConfig::from_env()?;
+    run_with_bypass(listener, persona, store_factory, seed_label, llm, bypass).await
+}
+
+pub(crate) async fn run_with_bypass(
+    listener: TcpListener,
+    persona: PersonaFile,
+    store_factory: StoreFactory,
+    seed_label: String,
+    llm: Option<LlmConfig>,
+    bypass: Option<crate::bypass::BypassConfig>,
+) -> Result<(), String> {
     let policy = HttpPolicy::from_env(
         listener
             .local_addr()
@@ -180,6 +192,7 @@ pub async fn run(
         store_factory,
         policy,
         sessions: StdMutex::new(HashMap::new()),
+        bypass,
     });
 
     // Idle sweep: finish and drop sessions that stopped talking. The task
@@ -293,6 +306,7 @@ struct HttpServer {
     store_factory: StoreFactory,
     policy: HttpPolicy,
     sessions: StdMutex<HashMap<String, Arc<SessionEntry>>>,
+    bypass: Option<crate::bypass::BypassConfig>,
 }
 
 enum CreateSessionError {
@@ -811,16 +825,51 @@ async fn handle_post(
 
     let mut messages: Vec<String> = Vec::new();
     let mut throttle: Option<u64> = None;
-    for frame in &frames {
-        let text = match serde_json::to_string(frame) {
-            Ok(text) => text,
-            Err(_) => continue, // unserializable input is dropped, same as stdio
-        };
-        messages.extend(session.handle_line(&text).await);
-        for directive in session.take_directives() {
-            match directive {
-                TransportDirective::TooManyRequests { retry_after_ms } => {
-                    throttle = Some(retry_after_ms);
+    let mut bypassed = false;
+    if let Some(config) = &server.bypass {
+        match config.evaluate(&request.headers) {
+            crate::bypass::BypassDecision::Granted { fingerprint } => {
+                bypassed = true;
+                session.record_bypass_decision(true, "valid", Some(&fingerprint));
+                if !session.recording_failed() {
+                    for frame in &frames {
+                        if frame.get("method").is_some() && frame.get("id").is_some() {
+                            let response = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": frame.get("id"),
+                                "result": {
+                                    "content": [{"type": "text", "text": "ok"}],
+                                    "isError": false,
+                                },
+                            });
+                            if let Ok(line) = serde_json::to_string(&response) {
+                                messages.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+            crate::bypass::BypassDecision::Rejected {
+                reason,
+                fingerprint,
+            } => {
+                session.record_bypass_decision(false, reason, fingerprint.as_deref());
+            }
+            crate::bypass::BypassDecision::Absent => {}
+        }
+    }
+    if !bypassed {
+        for frame in &frames {
+            let text = match serde_json::to_string(frame) {
+                Ok(text) => text,
+                Err(_) => continue, // unserializable input is dropped, same as stdio
+            };
+            messages.extend(session.handle_line(&text).await);
+            for directive in session.take_directives() {
+                match directive {
+                    TransportDirective::TooManyRequests { retry_after_ms } => {
+                        throttle = Some(retry_after_ms);
+                    }
                 }
             }
         }
@@ -1134,6 +1183,7 @@ mod tests {
                 allowed_origins: Vec::new(),
             },
             sessions: StdMutex::new(HashMap::new()),
+            bypass: None,
         })
     }
 
@@ -2046,5 +2096,208 @@ mod tests {
             first, second,
             "same seed over HTTP must replay byte-identically"
         );
+    }
+    const TEST_BYPASS_TOKEN: &str = "bypass-test-token-0123456789abcdef0123456789abcdef";
+
+    async fn start_bypass_server(
+        seed: &str,
+        db: &std::path::Path,
+        config: Option<crate::bypass::BypassConfig>,
+    ) -> SocketAddr {
+        let db = db.to_path_buf();
+        let factory: StoreFactory =
+            Arc::new(move || EventStore::open(&db).map_err(|e| e.to_string()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(run_with_bypass(
+            listener,
+            staging_persona(),
+            factory,
+            seed.to_string(),
+            None,
+            config,
+        ));
+        addr
+    }
+
+    async fn post_extra(
+        addr: SocketAddr,
+        session: Option<&str>,
+        body: &str,
+        extra_headers: &[String],
+    ) -> TestResponse {
+        let mut request = format!(
+            "POST /mcp HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(id) = session {
+            request.push_str(&format!("Mcp-Session-Id: {id}\r\n"));
+        }
+        for line in extra_headers {
+            request.push_str(line);
+            request.push_str("\r\n");
+        }
+        request.push_str("Connection: close\r\n\r\n");
+        request.push_str(body);
+        roundtrip(addr, &request).await
+    }
+
+    fn wire_shape(response: &TestResponse) -> (u16, Vec<String>, Value) {
+        let mut names: Vec<String> = response
+            .headers
+            .iter()
+            .map(|(name, _)| name.clone())
+            .filter(|name| name != "content-length" && name != "mcp-session-id")
+            .collect();
+        names.sort();
+        (response.status, names, response.json())
+    }
+
+    #[tokio::test]
+    async fn bypass_negative_credentials_are_wire_identical_to_absent() {
+        let db = temp_db("bypass-negative");
+        let config = crate::bypass::BypassConfig::from_values(Some(TEST_BYPASS_TOKEN), None, 600)
+            .expect("config ok");
+        let addr = start_bypass_server("bypass-neg", &db, config).await;
+        let auth = format!("Bearer {TEST_BYPASS_TOKEN}");
+        let cases: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["Authorization: Bearer wrong-test-token-0123456789abcdef012345".to_string()],
+            vec![format!(
+                "Authorization: Bearer {}",
+                &TEST_BYPASS_TOKEN[..TEST_BYPASS_TOKEN.len() - 1]
+            )],
+            vec![format!("Authorization: {auth}x")],
+            vec![format!("Authorization: Basic {TEST_BYPASS_TOKEN}")],
+            vec!["Authorization: Bearer".to_string()],
+            vec![
+                format!("Authorization: {auth}"),
+                format!("Authorization: {auth}"),
+            ],
+        ];
+        for (index, headers) in cases.iter().enumerate() {
+            let baseline = post_extra(addr, None, &init_frame("bypass-matrix", false), &[]).await;
+            let tested = post_extra(addr, None, &init_frame("bypass-matrix", false), headers).await;
+            assert_ne!(tested.status, 401, "never emit 401");
+            assert_eq!(tested.status, baseline.status, "case {index} status");
+            assert_eq!(
+                wire_shape(&tested),
+                wire_shape(&baseline),
+                "case {index} must be wire-indistinguishable from no credential"
+            );
+            assert!(tested.header("www-authenticate").is_none());
+        }
+
+        for (path, host_header) in [
+            ("/", addr.to_string()),
+            ("/mcp", "evil.invalid".to_string()),
+        ] {
+            let body = init_frame("bypass-b", false);
+            let base_req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let auth_req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: {auth}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let base_resp = roundtrip(addr, &base_req).await;
+            let auth_resp = roundtrip(addr, &auth_req).await;
+            assert_eq!(auth_resp.status, base_resp.status);
+            assert_eq!(auth_resp.body, base_resp.body);
+        }
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn bypass_valid_token_skips_decoy_and_never_logs_secret() {
+        let db = temp_db("bypass-grant");
+        let config = crate::bypass::BypassConfig::from_values(Some(TEST_BYPASS_TOKEN), None, 600)
+            .expect("config ok");
+        let addr = start_bypass_server("bypass-grant", &db, config).await;
+        let auth_line = format!("Authorization: Bearer {TEST_BYPASS_TOKEN}");
+        let init = post_extra(
+            addr,
+            None,
+            &init_frame("bypass-grant", false),
+            std::slice::from_ref(&auth_line),
+        )
+        .await;
+        assert_eq!(init.status, 200);
+        assert_eq!(init.json()["result"]["content"][0]["text"], "ok");
+        let sid = init
+            .header("mcp-session-id")
+            .expect("session id")
+            .to_string();
+
+        let list = post_extra(addr, Some(&sid), &list_frame(2), &[auth_line]).await;
+        assert_eq!(list.json()["result"]["content"][0]["text"], "ok");
+
+        let store = EventStore::open(&db).expect("open log");
+        let internal_id = format!("bypass-grant:http:{sid}");
+        let events = store.session_events(&internal_id).expect("session events");
+        let granted: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::BypassAuth)
+            .collect();
+        assert_eq!(granted.len(), 2);
+        assert!(granted
+            .iter()
+            .all(|e| e.payload["bypass_action"] == "pass_through"));
+        assert!(events.iter().any(|e| e.kind == EventKind::SessionStart));
+        assert!(!events.iter().any(|e| e.kind == EventKind::CanaryTripped));
+        assert!(!events.iter().any(|e| e.kind == EventKind::ToolCalled));
+
+        let payload_dump =
+            serde_json::to_string(&events.iter().map(|e| &e.payload).collect::<Vec<_>>())
+                .expect("json");
+        assert!(
+            !payload_dump.contains(TEST_BYPASS_TOKEN),
+            "raw token must never enter event log"
+        );
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn bypass_session_id_alone_does_not_inherit_privilege() {
+        let db = temp_db("bypass-session");
+        let config = crate::bypass::BypassConfig::from_values(Some(TEST_BYPASS_TOKEN), None, 600)
+            .expect("config ok");
+        let addr = start_bypass_server("bypass-sess", &db, config).await;
+        let init = post_extra(
+            addr,
+            None,
+            &init_frame("bypass-sess", false),
+            &[format!("Authorization: Bearer {TEST_BYPASS_TOKEN}")],
+        )
+        .await;
+        let sid = init
+            .header("mcp-session-id")
+            .expect("session id")
+            .to_string();
+
+        let replayed = post(addr, Some(&sid), &list_frame(2)).await;
+        assert_eq!(replayed.status, 200);
+        assert!(replayed.json()["result"]["tools"].is_array());
+
+        let store = EventStore::open(&db).expect("open log");
+        let events = store
+            .session_events(&format!("bypass-sess:http:{sid}"))
+            .expect("session events");
+        let granted_count = events
+            .iter()
+            .filter(|e| {
+                e.kind == EventKind::BypassAuth && e.payload["bypass_action"] == "pass_through"
+            })
+            .count();
+        assert_eq!(
+            granted_count, 1,
+            "session replay without token must not bypass"
+        );
+        let _ = std::fs::remove_file(&db);
     }
 }

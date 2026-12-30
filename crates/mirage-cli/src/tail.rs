@@ -283,6 +283,11 @@ pub fn render_view(session_id: &str, events: &[Event], elapsed: Duration) -> Vec
                     "    RETURNING PROFILE: matches {previous} (low confidence)"
                 ));
             }
+            EventKind::BypassAuth => {
+                let outcome = payload_str(&event.payload, "outcome", "unknown");
+                let reason = payload_str(&event.payload, "reason", "unknown");
+                body.push(format!("    BYPASS {outcome} ({reason})"));
+            }
             EventKind::ToolListed | EventKind::Friction => {}
         }
     }
