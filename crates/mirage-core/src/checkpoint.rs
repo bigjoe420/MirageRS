@@ -175,7 +175,9 @@ fn is_lower_hex(value: &str, expected_len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn validate_fields(head: &CheckpointHead) -> Result<(), CheckpointError> {
+/// Validate one checkpoint's version, suite, and field encodings independent
+/// of chain position. Chain linkage is checked by `validate_checkpoint_transition`.
+pub fn validate_checkpoint_fields(head: &CheckpointHead) -> Result<(), CheckpointError> {
     if head.checkpoint_version != CHECKPOINT_VERSION {
         return Err(CheckpointError::UnsupportedVersion(head.checkpoint_version));
     }
@@ -202,7 +204,7 @@ pub fn validate_checkpoint_transition(
     prev: Option<&CheckpointHead>,
     next: &CheckpointHead,
 ) -> Result<(), CheckpointError> {
-    validate_fields(next)?;
+    validate_checkpoint_fields(next)?;
     match prev {
         None => {
             if next.checkpoint_seq != 1 {
@@ -218,7 +220,7 @@ pub fn validate_checkpoint_transition(
             Ok(())
         }
         Some(previous) => {
-            validate_fields(previous)?;
+            validate_checkpoint_fields(previous)?;
             if next.store_id != previous.store_id {
                 return Err(CheckpointError::StoreMismatch);
             }

@@ -11,7 +11,10 @@
 //! public key; a root public key supplied inside an untrusted payload is
 //! never trusted. Private keys and seeds never implement revealing Debug.
 
-use mirage_core::checkpoint::ALG_SUITE_ED25519_ML_DSA_65;
+use mirage_core::checkpoint::{
+    checkpoint_signing_bytes, validate_checkpoint_fields, CheckpointHead,
+    ALG_SUITE_ED25519_ML_DSA_65,
+};
 use ml_dsa::Keypair as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -223,6 +226,24 @@ impl OnlineSigningKeys {
             ml_dsa_65_sig: hex_encode(&ml_sig.encode()),
         })
     }
+
+    /// Sign a validated checkpoint head with this witness's online keys and
+    /// attach the root certificate binding these online keys.
+    pub fn sign_checkpoint(
+        &self,
+        checkpoint: CheckpointHead,
+        root_cert: SignedRootCert,
+    ) -> Result<SignedCheckpoint, PqError> {
+        validate_checkpoint_fields(&checkpoint)
+            .map_err(|_| PqError::InvalidCertificate("invalid checkpoint fields"))?;
+        let msg = checkpoint_signing_bytes(&checkpoint)?;
+        let signature = self.dual_sign(&msg)?;
+        Ok(SignedCheckpoint {
+            checkpoint,
+            root_cert,
+            signature,
+        })
+    }
 }
 
 /// Public online verification keys parsed from validated bytes.
@@ -282,10 +303,41 @@ impl OnlineVerifyingKeys {
     }
 }
 
+impl OnlineVerifyingKeys {
+    /// Hex-encoded (ed25519, ml_dsa_65) public key pair for certificate checks.
+    pub fn public_hex(&self) -> (String, String) {
+        (
+            hex_encode(&self.ed25519_pub),
+            hex_encode(&self.ml_dsa_65_pub),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DualSignature {
     pub ed25519_sig: String,
     pub ml_dsa_65_sig: String,
+}
+
+/// Self-contained witnessed checkpoint envelope. Verification never trusts
+/// root keys or parameters supplied inside the envelope itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedCheckpoint {
+    pub checkpoint: CheckpointHead,
+    pub root_cert: SignedRootCert,
+    pub signature: DualSignature,
+}
+
+impl SignedCheckpoint {
+    /// Verify root certificate against the caller's pinned SLH-DSA root public
+    /// key and verify BOTH dual signatures over canonical checkpoint bytes.
+    pub fn verify(&self, pinned_root_pub_hex: &str) -> Result<(), PqError> {
+        validate_checkpoint_fields(&self.checkpoint)
+            .map_err(|_| PqError::InvalidCertificate("invalid checkpoint fields"))?;
+        let online_vk = verify_root_cert(pinned_root_pub_hex, &self.root_cert, None)?;
+        let msg = checkpoint_signing_bytes(&self.checkpoint)?;
+        online_vk.dual_verify(&msg, &self.signature)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
