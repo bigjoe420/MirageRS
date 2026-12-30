@@ -44,7 +44,9 @@ push) keeps online signing keys off the decoy host. An offline SLH-DSA
 Ed25519 + ML-DSA-65 (FIPS 204) key pair; a checkpoint counts as witnessed
 only when its root certificate verifies against the operator-pinned root
 public key and BOTH online signatures verify (strict AND, so stripping one
-algorithm fails). The external witness stores each canonical checkpoint in
+algorithm fails). The witness also enforces the root certificate validity
+window against its local system clock at startup. The external witness stores
+each canonical checkpoint in
 its own monotonic SQLite ledger, returns byte-identical receipts on identical
 retries, and answers HTTP 409 on conflicting positions without overwrite.
 Server push is off by default (`MIRAGE_CHECKPOINT_INTERVAL_SECS` unset or
@@ -56,9 +58,11 @@ hex characters). The server uses a dedicated `EventStore` handle, disables
 ambient proxies and redirects, caps response bodies at 512 KiB, verifies the
 returned `SignedCheckpoint` locally before treating it as witnessed, and on
 restart reconciles from the witness `GET /v1/head` ledger rather than local
-memory. At most one request is in flight and missed ticks coalesce. If the
-local database `head_rowid` falls below the witness's witnessed `head_rowid`
-(rollback), auto-push halts and logs a loud alert.
+memory. Before returning an unchanged result or extending the witnessed chain,
+the worker recomputes the previous witnessed prefix from raw row bytes and
+halts on divergence. At most one request is in flight and missed ticks
+coalesce. If the local database `head_rowid` falls below the witness's
+witnessed `head_rowid` (rollback), auto-push halts and logs a loud alert.
 
 For every externally witnessed prefix, this protects against undetected row
 edit, deletion, insertion, reordering, and rollback to an older database file

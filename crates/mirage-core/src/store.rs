@@ -887,12 +887,14 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let stores: Vec<_> = (0..8)
+            .map(|_| EventStore::open(&path).expect("open writer before spawning"))
+            .collect();
         let mut handles = Vec::new();
-        for writer in 0..8 {
-            let path = path.clone();
+        for (writer, store) in stores.into_iter().enumerate() {
             let barrier = std::sync::Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
-                let mut store = EventStore::open(&path).expect("open writer");
+                let mut store = store;
                 barrier.wait();
                 (0..10)
                     .map(|event| {

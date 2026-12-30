@@ -115,7 +115,7 @@ async fn worker_pushes_restart_reconciles_and_local_rollback_halts() {
     let mut worker = CheckpointWorker::new(cfg.clone()).expect("worker");
 
     let first = worker
-        .step(store.checkpoint_snapshot().expect("snap"))
+        .step(store.checkpoint_snapshot().expect("snap"), &db_path)
         .await;
     assert!(
         matches!(
@@ -132,7 +132,7 @@ async fn worker_pushes_restart_reconciles_and_local_rollback_halts() {
 
     append_rows(&mut store, "s:one", 8);
     let second = worker
-        .step(store.checkpoint_snapshot().expect("snap"))
+        .step(store.checkpoint_snapshot().expect("snap"), &db_path)
         .await;
     assert!(
         matches!(
@@ -145,7 +145,7 @@ async fn worker_pushes_restart_reconciles_and_local_rollback_halts() {
         "got {second:?}"
     );
     let unchanged = worker
-        .step(store.checkpoint_snapshot().expect("snap"))
+        .step(store.checkpoint_snapshot().expect("snap"), &db_path)
         .await;
     assert_eq!(unchanged, CheckpointStep::Unchanged { head_rowid: 20 });
 
@@ -155,13 +155,13 @@ async fn worker_pushes_restart_reconciles_and_local_rollback_halts() {
     let store = EventStore::open(&db_path).expect("reopen decoy store");
     let mut restarted = CheckpointWorker::new(cfg.clone()).expect("restarted worker");
     let after_restart = restarted
-        .step(store.checkpoint_snapshot().expect("snap"))
+        .step(store.checkpoint_snapshot().expect("snap"), &db_path)
         .await;
     assert_eq!(after_restart, CheckpointStep::Unchanged { head_rowid: 20 });
     let mut store = store;
     append_rows(&mut store, "s:one", 5);
     let third = restarted
-        .step(store.checkpoint_snapshot().expect("snap"))
+        .step(store.checkpoint_snapshot().expect("snap"), &db_path)
         .await;
     assert!(
         matches!(
@@ -179,7 +179,7 @@ async fn worker_pushes_restart_reconciles_and_local_rollback_halts() {
     std::fs::copy(&backup_path, &db_path).expect("restore older backup");
     let rolled_store = EventStore::open(&db_path).expect("open rolled back db");
     let halted = restarted
-        .step(rolled_store.checkpoint_snapshot().expect("snap"))
+        .step(rolled_store.checkpoint_snapshot().expect("snap"), &db_path)
         .await;
     match halted {
         CheckpointStep::Halted { reason } => {
@@ -188,7 +188,7 @@ async fn worker_pushes_restart_reconciles_and_local_rollback_halts() {
         other => panic!("expected rollback halt, got {other:?}"),
     }
     let still_halted = restarted
-        .step(rolled_store.checkpoint_snapshot().expect("snap"))
+        .step(rolled_store.checkpoint_snapshot().expect("snap"), &db_path)
         .await;
     assert!(matches!(still_halted, CheckpointStep::Halted { .. }));
 
@@ -209,6 +209,80 @@ async fn worker_pushes_restart_reconciles_and_local_rollback_halts() {
     for env in &list {
         env.verify(&fixture().0).expect("witness envelope verifies");
     }
+    witness_task.abort();
+}
+
+fn overwrite_first_row_preserving_cached_head(db_path: &Path) {
+    let conn = rusqlite::Connection::open(db_path).expect("open tampering connection");
+    let changed = conn
+        .execute(
+            "UPDATE events SET canonical = ?1 WHERE rowid = (SELECT MIN(rowid) FROM events)",
+            [b"{\"tampered\":true}".as_slice()],
+        )
+        .expect("rewrite witnessed canonical row");
+    assert_eq!(changed, 1);
+}
+
+#[tokio::test]
+async fn worker_halts_on_equal_rowid_witnessed_prefix_divergence() {
+    let dir = TempDir::new("equal-prefix-fork");
+    let (base_url, _state, witness_task) = start_witness(&dir.path("witness.db")).await;
+    let db_path = dir.path("decoy.db");
+    let mut store = EventStore::open(&db_path).expect("open decoy store");
+    append_rows(&mut store, "s:fork", 4);
+    let mut worker = CheckpointWorker::new(worker_config(&base_url)).expect("worker");
+    assert!(matches!(
+        worker
+            .step(store.checkpoint_snapshot().expect("snap"), &db_path)
+            .await,
+        CheckpointStep::Witnessed {
+            checkpoint_seq: 1,
+            head_rowid: 4
+        }
+    ));
+    drop(store);
+
+    overwrite_first_row_preserving_cached_head(&db_path);
+    let store = EventStore::open(&db_path).expect("reopen diverged store");
+    let outcome = worker
+        .step(store.checkpoint_snapshot().expect("snap"), &db_path)
+        .await;
+    assert!(
+        matches!(outcome, CheckpointStep::Halted { ref reason } if reason.contains("divergence")),
+        "expected divergence halt, got {outcome:?}"
+    );
+    witness_task.abort();
+}
+
+#[tokio::test]
+async fn worker_halts_before_extending_a_diverged_witnessed_prefix() {
+    let dir = TempDir::new("extended-prefix-fork");
+    let (base_url, _state, witness_task) = start_witness(&dir.path("witness.db")).await;
+    let db_path = dir.path("decoy.db");
+    let mut store = EventStore::open(&db_path).expect("open decoy store");
+    append_rows(&mut store, "s:fork", 4);
+    let mut worker = CheckpointWorker::new(worker_config(&base_url)).expect("worker");
+    assert!(matches!(
+        worker
+            .step(store.checkpoint_snapshot().expect("snap"), &db_path)
+            .await,
+        CheckpointStep::Witnessed {
+            checkpoint_seq: 1,
+            head_rowid: 4
+        }
+    ));
+    drop(store);
+
+    overwrite_first_row_preserving_cached_head(&db_path);
+    let mut store = EventStore::open(&db_path).expect("reopen diverged store");
+    append_rows(&mut store, "s:fork", 1);
+    let outcome = worker
+        .step(store.checkpoint_snapshot().expect("snap"), &db_path)
+        .await;
+    assert!(
+        matches!(outcome, CheckpointStep::Halted { ref reason } if reason.contains("divergence")),
+        "expected divergence halt, got {outcome:?}"
+    );
     witness_task.abort();
 }
 
@@ -325,7 +399,8 @@ async fn oversized_witness_response_is_never_marked_witnessed() {
         }
     });
     let dir = TempDir::new("oversize");
-    let mut store = EventStore::open(&dir.path("decoy.db")).expect("open store");
+    let db_path = dir.path("decoy.db");
+    let mut store = EventStore::open(&db_path).expect("open store");
     append_rows(&mut store, "s:cap", 3);
     let cfg = CheckpointConfig::parse_config(
         Some("5"),
@@ -338,7 +413,7 @@ async fn oversized_witness_response_is_never_marked_witnessed() {
     .expect("enabled");
     let mut worker = CheckpointWorker::new(cfg).expect("worker");
     let outcome = worker
-        .step(store.checkpoint_snapshot().expect("snap"))
+        .step(store.checkpoint_snapshot().expect("snap"), &db_path)
         .await;
     assert!(
         matches!(outcome, CheckpointStep::Unwitnessed { .. }),

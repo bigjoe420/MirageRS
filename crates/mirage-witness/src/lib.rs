@@ -76,7 +76,12 @@ impl WitnessState {
                     .to_string(),
             );
         }
-        let cert_vk = verify_root_cert(pinned_root_pub_hex, &root_cert, None)
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "witness system clock is before the Unix epoch".to_string())?;
+        let now_unix = i64::try_from(now_unix.as_secs())
+            .map_err(|_| "witness system clock exceeds the supported range".to_string())?;
+        let cert_vk = verify_root_cert(pinned_root_pub_hex, &root_cert, Some(now_unix))
             .map_err(|e| format!("witness root certificate failed verification: {e}"))?;
         if cert_vk != keys.verifying_keys() {
             return Err(
@@ -640,6 +645,39 @@ mod tests {
                 .checkpoint_seq,
             3
         );
+    }
+
+    #[test]
+    fn startup_rejects_expired_and_not_yet_valid_certificates() {
+        let root = OfflineRootKeypair::generate().expect("root keygen");
+        let online = OnlineSigningKeys::generate().expect("online keygen");
+        let (ed, ml) = online.export_seeds();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs() as i64;
+        let expired = root
+            .issue_root_cert(&online.verifying_keys(), 1, 0, 1, "expired")
+            .expect("expired cert");
+        let future = root
+            .issue_root_cert(
+                &online.verifying_keys(),
+                2,
+                now.saturating_add(3_600),
+                now.saturating_add(7_200),
+                "not-yet-valid",
+            )
+            .expect("future cert");
+
+        for (tag, cert) in [("expired", expired), ("future", future)] {
+            let db = TempDb::new();
+            let keys = OnlineSigningKeys::from_seeds(&ed, &ml).expect("keys from seeds");
+            assert!(
+                WitnessState::open(&db.0, keys, cert, TEST_TOKEN, &root.verifying_key_hex())
+                    .is_err(),
+                "witness accepted {tag} certificate"
+            );
+        }
     }
 
     #[test]
