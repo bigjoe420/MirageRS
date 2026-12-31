@@ -126,13 +126,27 @@ controls also determine who can read witnessed checkpoint metadata.
 # Offline machine: writes root-secret.hex (0600), root-pub.hex, online-keys.json,
 # online-pubs.json, and an initial root-cert.json. Never overwrites files.
 ./target/debug/mirage-cli checkpoint-keygen --out-dir /secure/keys --days 365
+# Generate a replacement online key pair on the witness host without creating a new root:
+./target/debug/mirage-cli checkpoint-online-keygen --out-dir /witness/next-keys
 # Re-issue from public keys only (no online private keys on the offline host):
 ./target/debug/mirage-cli checkpoint-cert-issue --root-sk /secure/keys/root-secret.hex \
-  --online-pubs /secure/keys/online-pubs.json --out /secure/keys/next-cert.json --days 365
+  --online-pubs /secure/keys/online-pubs.json --out /secure/keys/next-cert.json --epoch 1 --days 365
+# Import a verified legacy epoch-1 cert and explicitly select its renewable binding:
+./target/debug/mirage-cli checkpoint-cert-import --root-sk /secure/keys/root-secret.hex \
+  --cert /secure/keys/legacy-cert.json --active
 # Audit a DB copy against envelopes pulled directly from the witness (or --export FILE):
 ./target/debug/mirage-cli verify-witness --db /evidence/decoy.db \
   --root-pub "$(cat /secure/keys/root-pub.hex)" --witness-url http://127.0.0.1:9787
 ```
+
+Initial keygen writes `root-issuer-state.json` beside the offline root. Certificate
+issuance requires an explicit `--epoch`; renewal keeps the existing key pair and
+epoch, while new keys require `--rotate` and a strictly higher epoch. Issuer
+state is committed before the certificate output, so a failed output write may
+burn an epoch but never reuses it for another key binding. These issuance
+primitives do not complete live rotation enforcement: do not perform a
+production rotation until witness, server, audit, and runbook phases have all
+shipped.
 
 ## Current status
 
