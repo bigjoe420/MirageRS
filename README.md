@@ -45,8 +45,22 @@ Ed25519 + ML-DSA-65 (FIPS 204) key pair; a checkpoint counts as witnessed
 only when its root certificate verifies against the operator-pinned root
 public key and BOTH online signatures verify (strict AND, so stripping one
 algorithm fails). The witness also enforces the root certificate validity
-window against its local system clock at startup. The external witness stores
-each canonical checkpoint in
+window against its local system clock at startup and before each new signature.
+`MIRAGE_WITNESS_MIN_EPOCH` sets an operator-controlled minimum epoch and defaults
+to `1`. During incident recovery, set it strictly above every compromised epoch.
+The setting is validated at startup and enforced again before new signatures.
+
+The witness verifies every stored envelope against the pinned root during startup,
+rejects mixed roots and unverifiable history, and commits its active binding and
+epoch high-water before binding the listener. A stale signer, epoch regression,
+same-epoch key conflict, or cross-epoch reuse of either public-key component is
+rejected. New checkpoints return HTTP 503 with `stale_signer` or
+`certificate_expired` without inserting a row. Existing history and byte-identical
+retries remain available only while that validly started process is running. The
+external floor remains necessary after a full ledger restore because restored
+local high-water state cannot protect itself.
+
+The external witness stores each canonical checkpoint in
 its own monotonic SQLite ledger, returns byte-identical receipts on identical
 retries, and answers HTTP 409 on conflicting positions without overwrite.
 Server push is off by default (`MIRAGE_CHECKPOINT_INTERVAL_SECS` unset or
@@ -141,6 +155,12 @@ controls also determine who can read witnessed checkpoint metadata.
 # Audit a DB copy against envelopes pulled directly from the witness (or --export FILE):
 ./target/debug/mirage-cli verify-witness --db /evidence/decoy.db \
   --root-pub "$(cat /secure/keys/root-pub.hex)" --witness-url http://127.0.0.1:9787
+```
+
+Set the live witness floor explicitly during deployment or recovery:
+
+```bash
+MIRAGE_WITNESS_MIN_EPOCH=1
 ```
 
 Initial keygen writes `root-issuer-state.json` beside the offline root. Back up

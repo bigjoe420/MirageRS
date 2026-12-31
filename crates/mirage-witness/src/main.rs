@@ -15,6 +15,20 @@ struct Config {
     cert_file: PathBuf,
     root_pub_hex: String,
     push_token: String,
+    min_epoch: u64,
+}
+
+fn parse_min_epoch(raw: Option<&str>) -> Result<u64, String> {
+    match raw {
+        None => Ok(1),
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|epoch| *epoch > 0 && *epoch <= i64::MAX as u64)
+            .ok_or_else(|| {
+                "MIRAGE_WITNESS_MIN_EPOCH must be an integer in 1..=i64::MAX".to_string()
+            }),
+    }
 }
 
 fn required_env(name: &str) -> Result<String, String> {
@@ -37,6 +51,7 @@ fn config_from_env() -> Result<Config, String> {
         cert_file: PathBuf::from(required_env("MIRAGE_WITNESS_ROOT_CERT_FILE")?),
         root_pub_hex: required_env("MIRAGE_WITNESS_ROOT_PUB")?,
         push_token: required_env("MIRAGE_WITNESS_PUSH_TOKEN")?,
+        min_epoch: parse_min_epoch(std::env::var("MIRAGE_WITNESS_MIN_EPOCH").ok().as_deref())?,
     })
 }
 
@@ -115,14 +130,20 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let state =
-        match WitnessState::open(&cfg.db_path, keys, cert, &cfg.push_token, &cfg.root_pub_hex) {
-            Ok(state) => Arc::new(state),
-            Err(e) => {
-                eprintln!("mirage-witness startup check failed: {e}");
-                return ExitCode::from(2);
-            }
-        };
+    let state = match WitnessState::open(
+        &cfg.db_path,
+        keys,
+        cert,
+        &cfg.push_token,
+        &cfg.root_pub_hex,
+        cfg.min_epoch,
+    ) {
+        Ok(state) => Arc::new(state),
+        Err(e) => {
+            eprintln!("mirage-witness startup check failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let listener = match tokio::net::TcpListener::bind(cfg.listen).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -136,4 +157,18 @@ async fn main() -> ExitCode {
     );
     serve_listener(listener, state).await;
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimum_epoch_is_strict_and_defaults_to_one() {
+        assert_eq!(parse_min_epoch(None).expect("default"), 1);
+        assert_eq!(parse_min_epoch(Some("2")).expect("two"), 2);
+        for raw in ["0", "-1", "abc", "9223372036854775808"] {
+            assert!(parse_min_epoch(Some(raw)).is_err(), "accepted {raw}");
+        }
+    }
 }

@@ -1483,6 +1483,7 @@ async fn cli_keygen_cert_audit_rewrite_rollback_and_hygiene() {
             initial_cert,
             PUSH_TOKEN,
             &root_pub,
+            1,
         )
         .expect("open witness"),
     );

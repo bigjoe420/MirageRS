@@ -10,13 +10,14 @@ use mirage_core::checkpoint::{
     CheckpointHead,
 };
 use mirage_pq::{verify_root_cert, OnlineSigningKeys, SignedRootCert};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use subtle::ConstantTimeEq;
 
+pub mod policy;
 pub mod server;
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -52,6 +53,9 @@ struct Inner {
     conn: Connection,
     keys: OnlineSigningKeys,
     root_cert: SignedRootCert,
+    root_key_id: String,
+    active: policy::KeyBinding,
+    min_epoch: u64,
 }
 
 pub struct WitnessState {
@@ -69,6 +73,7 @@ impl WitnessState {
         root_cert: SignedRootCert,
         push_token: &str,
         pinned_root_pub_hex: &str,
+        min_epoch: u64,
     ) -> Result<Self, String> {
         if push_token.len() < 32 || !push_token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(
@@ -89,7 +94,14 @@ impl WitnessState {
                     .to_string(),
             );
         }
-        let conn = Connection::open(db_path).map_err(|e| format!("open witness ledger: {e}"))?;
+        let active = policy::KeyBinding {
+            epoch: root_cert.cert.key_epoch,
+            ed25519_pub: root_cert.cert.ed25519_pub.clone(),
+            ml_dsa_65_pub: root_cert.cert.ml_dsa_65_pub.clone(),
+        };
+        let root_key_id = root_cert.cert.root_key_id.clone();
+        let mut conn =
+            Connection::open(db_path).map_err(|e| format!("open witness ledger: {e}"))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| format!("set witness busy timeout: {e}"))?;
         conn.execute_batch(
@@ -103,12 +115,22 @@ impl WitnessState {
             );",
         )
         .map_err(|e| format!("initialize witness ledger schema: {e}"))?;
+        policy::migrate_startup(
+            &mut conn,
+            pinned_root_pub_hex,
+            &root_key_id,
+            &active,
+            min_epoch,
+        )?;
         let push_digest: [u8; 32] = Sha256::digest(push_token.as_bytes()).into();
         Ok(Self {
             inner: Mutex::new(Inner {
                 conn,
                 keys,
                 root_cert,
+                root_key_id,
+                active,
+                min_epoch,
             }),
             push_digest,
         })
@@ -152,11 +174,11 @@ impl WitnessState {
                 if !self.push_authorized(&request.headers) {
                     return error_reply(401, "unauthorized");
                 }
-                let inner = match self.lock_inner() {
+                let mut inner = match self.lock_inner() {
                     Ok(guard) => guard,
                     Err(reply) => return reply,
                 };
-                self.post_checkpoint(&inner, &request.body)
+                self.post_checkpoint(&mut inner, &request.body)
             }
             ("GET", "/v1/head") => {
                 let inner = match self.lock_inner() {
@@ -177,7 +199,18 @@ impl WitnessState {
         }
     }
 
-    fn post_checkpoint(&self, inner: &Inner, body: &[u8]) -> HttpReply {
+    fn post_checkpoint(&self, inner: &mut Inner, body: &[u8]) -> HttpReply {
+        let now_unix = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(now) => match i64::try_from(now.as_secs()) {
+                Ok(now) => now,
+                Err(_) => return error_reply(500, "clock_out_of_range"),
+            },
+            Err(_) => return error_reply(500, "clock_before_epoch"),
+        };
+        self.post_checkpoint_at(inner, body, now_unix)
+    }
+
+    fn post_checkpoint_at(&self, inner: &mut Inner, body: &[u8], now_unix: i64) -> HttpReply {
         if body.len() > MAX_BODY_BYTES {
             return error_reply(413, "body_too_large");
         }
@@ -199,89 +232,29 @@ impl WitnessState {
             (Ok(seq), Ok(rowid)) => (seq, rowid),
             _ => return error_reply(400, "invalid_checkpoint_fields"),
         };
-
-        let existing: Option<(Vec<u8>, String)> = match inner
-            .conn
-            .query_row(
-                "SELECT canonical, envelope FROM witnessed_checkpoints
-                 WHERE store_id = ?1 AND checkpoint_seq = ?2",
-                params![candidate.store_id, seq_sql],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-        {
-            Ok(row) => row,
-            Err(_) => return error_reply(500, "ledger_read_failed"),
-        };
-        if let Some((stored_canonical, stored_envelope)) = existing {
-            if stored_canonical == canonical {
-                // Idempotent retry: exact stored envelope, no re-sign, no new row.
-                return HttpReply {
-                    status: 200,
-                    body: stored_envelope,
+        match existing_row(&inner.conn, &candidate.store_id, seq_sql) {
+            Ok(Some((stored_canonical, stored_envelope))) => {
+                return if stored_canonical == canonical {
+                    HttpReply {
+                        status: 200,
+                        body: stored_envelope,
+                    }
+                } else {
+                    error_reply(409, "checkpoint_conflict")
                 };
             }
-            return error_reply(409, "checkpoint_conflict");
-        }
-
-        let prev_row: Option<Vec<u8>> = match inner
-            .conn
-            .query_row(
-                "SELECT canonical FROM witnessed_checkpoints
-                 WHERE store_id = ?1 ORDER BY checkpoint_seq DESC LIMIT 1",
-                params![candidate.store_id],
-                |row| row.get(0),
-            )
-            .optional()
-        {
-            Ok(row) => row,
+            Ok(None) => {}
             Err(_) => return error_reply(500, "ledger_read_failed"),
-        };
-        let prev: Option<CheckpointHead> = match prev_row {
-            Some(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(head) => Some(head),
-                Err(_) => return error_reply(500, "ledger_decode_failed"),
-            },
-            None => None,
-        };
-        if let Err(err) = validate_checkpoint_transition(prev.as_ref(), &candidate) {
-            return json_reply(
-                400,
-                json!({"error": "invalid_checkpoint_transition", "detail": err.to_string()}),
-            );
         }
-        let envelope = match inner
-            .keys
-            .sign_checkpoint(candidate, inner.root_cert.clone())
-        {
-            Ok(env) => env,
-            Err(_) => return error_reply(500, "checkpoint_sign_failed"),
-        };
-        let envelope_json = match serde_json::to_string(&envelope) {
-            Ok(text) => text,
-            Err(_) => return error_reply(500, "envelope_encode_failed"),
-        };
-        if inner
-            .conn
-            .execute(
-                "INSERT INTO witnessed_checkpoints (store_id, checkpoint_seq, head_rowid, canonical, envelope)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    envelope.checkpoint.store_id,
-                    seq_sql,
-                    head_rowid_sql,
-                    canonical,
-                    envelope_json,
-                ],
-            )
-            .is_err()
-        {
-            return error_reply(500, "ledger_write_failed");
-        }
-        HttpReply {
-            status: 200,
-            body: envelope_json,
-        }
+        post_new_checkpoint(
+            inner,
+            candidate,
+            canonical,
+            seq_sql,
+            head_rowid_sql,
+            now_unix,
+        )
+        .unwrap_or_else(|reply| reply)
     }
 
     fn get_head(&self, inner: &Inner, query: &str) -> HttpReply {
@@ -399,6 +372,113 @@ impl WitnessState {
     }
 }
 
+fn existing_row(
+    conn: &Connection,
+    store_id: &str,
+    checkpoint_seq: i64,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    conn.query_row(
+        "SELECT canonical, envelope FROM witnessed_checkpoints
+         WHERE store_id = ?1 AND checkpoint_seq = ?2",
+        params![store_id, checkpoint_seq],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(|_| "ledger_read_failed".to_string())
+}
+
+fn previous_head(conn: &Connection, store_id: &str) -> Result<Option<CheckpointHead>, String> {
+    let bytes: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT canonical FROM witnessed_checkpoints
+             WHERE store_id = ?1 ORDER BY checkpoint_seq DESC LIMIT 1",
+            params![store_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "ledger_read_failed".to_string())?;
+    bytes
+        .map(|value| serde_json::from_slice(&value).map_err(|_| "ledger_decode_failed".to_string()))
+        .transpose()
+}
+
+fn certificate_window_valid(root_cert: &SignedRootCert, now_unix: i64) -> bool {
+    now_unix >= root_cert.cert.not_before_unix && now_unix <= root_cert.cert.not_after_unix
+}
+
+fn post_new_checkpoint(
+    inner: &mut Inner,
+    candidate: CheckpointHead,
+    canonical: Vec<u8>,
+    seq_sql: i64,
+    head_rowid_sql: i64,
+    now_unix: i64,
+) -> Result<HttpReply, HttpReply> {
+    let Inner {
+        conn,
+        keys,
+        root_cert,
+        root_key_id,
+        active,
+        min_epoch,
+    } = inner;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| error_reply(500, "ledger_write_failed"))?;
+    if let Some((stored_canonical, stored_envelope)) =
+        existing_row(&tx, &candidate.store_id, seq_sql).map_err(|code| error_reply(500, &code))?
+    {
+        tx.commit()
+            .map_err(|_| error_reply(500, "ledger_write_failed"))?;
+        return Ok(if stored_canonical == canonical {
+            HttpReply {
+                status: 200,
+                body: stored_envelope,
+            }
+        } else {
+            error_reply(409, "checkpoint_conflict")
+        });
+    }
+    let previous =
+        previous_head(&tx, &candidate.store_id).map_err(|code| error_reply(500, &code))?;
+    if validate_checkpoint_transition(previous.as_ref(), &candidate).is_err() {
+        return Err(error_reply(400, "invalid_checkpoint_transition"));
+    }
+    if !certificate_window_valid(root_cert, now_unix) {
+        return Err(error_reply(503, "certificate_expired"));
+    }
+    policy::check_active(&tx, root_key_id, active, *min_epoch).map_err(|error| match error {
+        policy::PolicyError::StaleSigner(_) => error_reply(503, "stale_signer"),
+        policy::PolicyError::Storage(_) => error_reply(500, "ledger_read_failed"),
+    })?;
+    policy::persist_active(&tx, root_key_id, active)
+        .map_err(|_| error_reply(500, "ledger_write_failed"))?;
+    let envelope = keys
+        .sign_checkpoint(candidate.clone(), root_cert.clone())
+        .map_err(|_| error_reply(500, "checkpoint_sign_failed"))?;
+    let envelope_json =
+        serde_json::to_string(&envelope).map_err(|_| error_reply(500, "envelope_encode_failed"))?;
+    tx.execute(
+        "INSERT INTO witnessed_checkpoints
+            (store_id, checkpoint_seq, head_rowid, canonical, envelope)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            candidate.store_id,
+            seq_sql,
+            head_rowid_sql,
+            canonical,
+            envelope_json
+        ],
+    )
+    .map_err(|_| error_reply(500, "ledger_write_failed"))?;
+    tx.commit()
+        .map_err(|_| error_reply(500, "ledger_write_failed"))?;
+    Ok(HttpReply {
+        status: 200,
+        body: envelope_json,
+    })
+}
+
 fn query_param(query: &str, key: &str) -> Result<Option<String>, ()> {
     let mut found = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
@@ -467,7 +547,7 @@ mod tests {
     fn new_state(db: &TempDb) -> (WitnessState, String) {
         let (root_hex, ed, ml, cert) = fixture();
         let keys = OnlineSigningKeys::from_seeds(ed, ml).expect("from seeds");
-        let state = WitnessState::open(&db.0, keys, cert.clone(), TEST_TOKEN, root_hex)
+        let state = WitnessState::open(&db.0, keys, cert.clone(), TEST_TOKEN, root_hex, 1)
             .expect("open witness state");
         (state, root_hex.clone())
     }
@@ -673,7 +753,7 @@ mod tests {
             let db = TempDb::new();
             let keys = OnlineSigningKeys::from_seeds(&ed, &ml).expect("keys from seeds");
             assert!(
-                WitnessState::open(&db.0, keys, cert, TEST_TOKEN, &root.verifying_key_hex())
+                WitnessState::open(&db.0, keys, cert, TEST_TOKEN, &root.verifying_key_hex(), 1)
                     .is_err(),
                 "witness accepted {tag} certificate"
             );
@@ -690,7 +770,8 @@ mod tests {
             OnlineSigningKeys::from_seeds(ed, ml).unwrap(),
             cert.clone(),
             "short",
-            root_hex
+            root_hex,
+            1
         )
         .is_err());
         let other_root = OfflineRootKeypair::generate().expect("other root");
@@ -699,15 +780,497 @@ mod tests {
             online,
             cert.clone(),
             TEST_TOKEN,
-            &other_root.verifying_key_hex()
+            &other_root.verifying_key_hex(),
+            1
         )
         .is_err());
         let different_online = OnlineSigningKeys::generate().expect("other online");
         let db2 = TempDb::new();
-        assert!(
-            WitnessState::open(&db2.0, different_online, cert.clone(), TEST_TOKEN, root_hex)
-                .is_err()
+        assert!(WitnessState::open(
+            &db2.0,
+            different_online,
+            cert.clone(),
+            TEST_TOKEN,
+            root_hex,
+            1
+        )
+        .is_err());
+    }
+
+    fn startup_error(result: Result<WitnessState, String>) -> String {
+        match result {
+            Ok(_) => panic!("startup unexpectedly succeeded"),
+            Err(error) => error,
+        }
+    }
+
+    fn insert_history(db: &TempDb, envelope: &SignedCheckpoint) {
+        let conn = Connection::open(&db.0).expect("open history db");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS witnessed_checkpoints (
+                store_id TEXT NOT NULL,
+                checkpoint_seq INTEGER NOT NULL,
+                head_rowid INTEGER NOT NULL,
+                canonical BLOB NOT NULL,
+                envelope TEXT NOT NULL,
+                PRIMARY KEY (store_id, checkpoint_seq)
+            );",
+        )
+        .expect("history schema");
+        conn.execute(
+            "INSERT INTO witnessed_checkpoints
+                (store_id, checkpoint_seq, head_rowid, canonical, envelope)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                envelope.checkpoint.store_id,
+                i64::try_from(envelope.checkpoint.checkpoint_seq).expect("sequence range"),
+                i64::try_from(envelope.checkpoint.head_rowid).expect("rowid range"),
+                canonical_checkpoint_bytes(&envelope.checkpoint).expect("canonical"),
+                serde_json::to_string(envelope).expect("envelope JSON"),
+            ],
+        )
+        .expect("insert history");
+    }
+
+    #[test]
+    fn startup_rejects_unverifiable_history() {
+        let root = OfflineRootKeypair::generate().expect("root");
+        let online = OnlineSigningKeys::generate().expect("online");
+        let (ed, ml) = online.export_seeds();
+        let cert = root
+            .issue_root_cert(
+                &online.verifying_keys(),
+                1,
+                1_700_000_000,
+                1_900_000_000,
+                "root",
+            )
+            .expect("cert");
+        let head = chain(1, "startup-invalid")[0].clone();
+
+        for damage in ["root", "online", "json"] {
+            let db = TempDb::new();
+            let mut envelope = online
+                .sign_checkpoint(head.clone(), cert.clone())
+                .expect("sign");
+            match damage {
+                "root" => envelope.root_cert.root_sig = "00".to_string(),
+                "online" => envelope.signature.ed25519_sig = "00".to_string(),
+                _ => {
+                    let conn = Connection::open(&db.0).expect("db");
+                    conn.execute_batch(
+                        "CREATE TABLE witnessed_checkpoints (
+                            store_id TEXT NOT NULL,
+                            checkpoint_seq INTEGER NOT NULL,
+                            head_rowid INTEGER NOT NULL,
+                            canonical BLOB NOT NULL,
+                            envelope TEXT NOT NULL,
+                            PRIMARY KEY (store_id, checkpoint_seq)
+                        );",
+                    )
+                    .expect("schema");
+                    conn.execute(
+                        "INSERT INTO witnessed_checkpoints VALUES ('store', 1, 1, X'00', '{')",
+                        [],
+                    )
+                    .expect("malformed row");
+                }
+            }
+            if damage != "json" {
+                insert_history(&db, &envelope);
+            }
+            let keys = OnlineSigningKeys::from_seeds(&ed, &ml).expect("keys");
+            assert!(
+                WitnessState::open(
+                    &db.0,
+                    keys,
+                    cert.clone(),
+                    TEST_TOKEN,
+                    &root.verifying_key_hex(),
+                    1,
+                )
+                .is_err(),
+                "accepted {damage} history"
+            );
+            let conn = Connection::open(&db.0).expect("verify unchanged");
+            let policy_table_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'witness_policy')",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("policy table check");
+            if policy_table_exists {
+                let policies = conn
+                    .query_row("SELECT COUNT(*) FROM witness_policy", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .expect("policy count");
+                assert_eq!(policies, 0, "{damage} changed policy");
+            }
+        }
+    }
+
+    #[test]
+    fn startup_migration_requires_latest_legacy_binding_and_rejects_mixed_roots() {
+        let root = OfflineRootKeypair::generate().expect("root");
+        let first = OnlineSigningKeys::generate().expect("first keys");
+        let second = OnlineSigningKeys::generate().expect("second keys");
+        let first_cert = root
+            .issue_root_cert(
+                &first.verifying_keys(),
+                1,
+                1_700_000_000,
+                1_900_000_000,
+                "root",
+            )
+            .expect("first cert");
+        let second_cert = root
+            .issue_root_cert(
+                &second.verifying_keys(),
+                1,
+                1_700_000_000,
+                1_900_000_000,
+                "root",
+            )
+            .expect("second cert");
+        let heads = chain(2, "legacy");
+        let db = TempDb::new();
+        insert_history(
+            &db,
+            &first
+                .sign_checkpoint(heads[0].clone(), first_cert.clone())
+                .expect("first"),
         );
+        insert_history(
+            &db,
+            &second
+                .sign_checkpoint(heads[1].clone(), second_cert.clone())
+                .expect("second"),
+        );
+        let (first_ed, first_ml) = first.export_seeds();
+        let error = startup_error(WitnessState::open(
+            &db.0,
+            OnlineSigningKeys::from_seeds(&first_ed, &first_ml).expect("old keys"),
+            first_cert,
+            TEST_TOKEN,
+            &root.verifying_key_hex(),
+            1,
+        ));
+        assert!(error.contains("rotate to epoch 2 or higher"), "{error}");
+        let (second_ed, second_ml) = second.export_seeds();
+        WitnessState::open(
+            &db.0,
+            OnlineSigningKeys::from_seeds(&second_ed, &second_ml).expect("latest keys"),
+            second_cert.clone(),
+            TEST_TOKEN,
+            &root.verifying_key_hex(),
+            1,
+        )
+        .expect("latest legacy binding");
+
+        let other_root = OfflineRootKeypair::generate().expect("other root");
+        let mixed_cert = other_root
+            .issue_root_cert(
+                &second.verifying_keys(),
+                1,
+                1_700_000_000,
+                1_900_000_000,
+                "other",
+            )
+            .expect("other cert");
+        let mixed_db = TempDb::new();
+        insert_history(
+            &mixed_db,
+            &second
+                .sign_checkpoint(heads[0].clone(), second_cert.clone())
+                .expect("second"),
+        );
+        insert_history(
+            &mixed_db,
+            &second
+                .sign_checkpoint(heads[1].clone(), mixed_cert)
+                .expect("mixed"),
+        );
+        let error = startup_error(WitnessState::open(
+            &mixed_db.0,
+            OnlineSigningKeys::from_seeds(&second_ed, &second_ml).expect("latest keys"),
+            second_cert,
+            TEST_TOKEN,
+            &root.verifying_key_hex(),
+            1,
+        ));
+        assert!(error.contains("mixed_root_ledger"), "{error}");
+    }
+
+    #[test]
+    fn startup_rotation_persists_before_any_new_checkpoint() {
+        let root = OfflineRootKeypair::generate().expect("root");
+        let old = OnlineSigningKeys::generate().expect("old keys");
+        let new = OnlineSigningKeys::generate().expect("new keys");
+        let old_cert = root
+            .issue_root_cert(
+                &old.verifying_keys(),
+                1,
+                1_700_000_000,
+                1_900_000_000,
+                "root",
+            )
+            .expect("old cert");
+        let new_cert = root
+            .issue_root_cert(
+                &new.verifying_keys(),
+                2,
+                1_700_000_000,
+                1_900_000_000,
+                "root",
+            )
+            .expect("new cert");
+        let db = TempDb::new();
+        let (new_ed, new_ml) = new.export_seeds();
+        WitnessState::open(
+            &db.0,
+            OnlineSigningKeys::from_seeds(&new_ed, &new_ml).expect("new keys"),
+            new_cert,
+            TEST_TOKEN,
+            &root.verifying_key_hex(),
+            1,
+        )
+        .expect("rotation");
+        let (old_ed, old_ml) = old.export_seeds();
+        assert!(
+            WitnessState::open(
+                &db.0,
+                OnlineSigningKeys::from_seeds(&old_ed, &old_ml).expect("old keys"),
+                old_cert,
+                TEST_TOKEN,
+                &root.verifying_key_hex(),
+                1,
+            )
+            .is_err(),
+            "old cert restarted after rotation"
+        );
+    }
+
+    #[test]
+    fn startup_rejects_active_cert_behind_verified_history() {
+        let db = TempDb::new();
+        let (root_hex, ed, ml, cert) = fixture();
+        let keys = OnlineSigningKeys::from_seeds(ed, ml).expect("keys");
+        let history = keys
+            .sign_checkpoint(chain(1, "stale-history")[0].clone(), cert.clone())
+            .expect("sign");
+        insert_history(&db, &history);
+        let error = startup_error(WitnessState::open(
+            &db.0,
+            keys,
+            cert.clone(),
+            TEST_TOKEN,
+            root_hex,
+            2,
+        ));
+        assert!(error.contains("epoch_below_minimum"), "{error}");
+    }
+
+    #[test]
+    fn startup_rejects_zero_minimum_epoch() {
+        let db = TempDb::new();
+        let (root_hex, ed, ml, cert) = fixture();
+        let keys = OnlineSigningKeys::from_seeds(ed, ml).expect("keys");
+        let error = startup_error(WitnessState::open(
+            &db.0,
+            keys,
+            cert.clone(),
+            TEST_TOKEN,
+            root_hex,
+            0,
+        ));
+        assert!(error.contains("epoch_out_of_range"), "{error}");
+    }
+
+    fn ledger_row_count(db: &TempDb) -> i64 {
+        Connection::open(&db.0)
+            .expect("open ledger")
+            .query_row("SELECT COUNT(*) FROM witnessed_checkpoints", [], |row| {
+                row.get(0)
+            })
+            .expect("row count")
+    }
+
+    #[test]
+    fn running_policy_rejects_stale_signer_without_inserting() {
+        let root = OfflineRootKeypair::generate().expect("root");
+        let old = OnlineSigningKeys::generate().expect("old keys");
+        let new = OnlineSigningKeys::generate().expect("new keys");
+        let old_cert = root
+            .issue_root_cert(
+                &old.verifying_keys(),
+                1,
+                1_700_000_000,
+                1_900_000_000,
+                "root",
+            )
+            .expect("old cert");
+        let new_cert = root
+            .issue_root_cert(
+                &new.verifying_keys(),
+                2,
+                1_700_000_000,
+                1_900_000_000,
+                "root",
+            )
+            .expect("new cert");
+        let db = TempDb::new();
+        let (old_ed, old_ml) = old.export_seeds();
+        let old_state = WitnessState::open(
+            &db.0,
+            OnlineSigningKeys::from_seeds(&old_ed, &old_ml).expect("old keys"),
+            old_cert,
+            TEST_TOKEN,
+            &root.verifying_key_hex(),
+            1,
+        )
+        .expect("old state");
+        let (new_ed, new_ml) = new.export_seeds();
+        let _new_state = WitnessState::open(
+            &db.0,
+            OnlineSigningKeys::from_seeds(&new_ed, &new_ml).expect("new keys"),
+            new_cert,
+            TEST_TOKEN,
+            &root.verifying_key_hex(),
+            1,
+        )
+        .expect("rotated state");
+        let reply = post(
+            &old_state,
+            &serde_json::to_value(&chain(1, "running-stale")[0]).expect("head"),
+            Some(TEST_TOKEN),
+        );
+        assert_eq!(reply.status, 503);
+        assert!(reply.body.contains("stale_signer"), "{}", reply.body);
+        assert_eq!(ledger_row_count(&db), 0);
+    }
+
+    #[test]
+    fn running_policy_expiry_and_floor_do_not_break_identical_retry() {
+        let db = TempDb::new();
+        let (state, _) = new_state(&db);
+        let head = chain(2, "running-window");
+        let first = post(
+            &state,
+            &serde_json::to_value(&head[0]).expect("head"),
+            Some(TEST_TOKEN),
+        );
+        assert_eq!(first.status, 200, "{}", first.body);
+        {
+            let mut inner = state.inner.lock().expect("inner");
+            let expired = state.post_checkpoint_at(
+                &mut inner,
+                &serde_json::to_vec(&head[1]).expect("body"),
+                1_900_000_001,
+            );
+            assert_eq!(expired.status, 503);
+            assert!(expired.body.contains("certificate_expired"));
+            inner.min_epoch = 2;
+        }
+        let retry = post(
+            &state,
+            &serde_json::to_value(&head[0]).expect("head"),
+            Some(TEST_TOKEN),
+        );
+        assert_eq!(retry.status, 200);
+        assert_eq!(retry.body, first.body);
+        let blocked = post(
+            &state,
+            &serde_json::to_value(&head[1]).expect("head"),
+            Some(TEST_TOKEN),
+        );
+        assert_eq!(blocked.status, 503);
+        assert!(blocked.body.contains("stale_signer"));
+        assert_eq!(ledger_row_count(&db), 1);
+    }
+
+    fn race_posts(
+        db: &TempDb,
+        first_head: CheckpointHead,
+        second_head: CheckpointHead,
+    ) -> (HttpReply, HttpReply) {
+        let (first_state, _) = new_state(db);
+        let (second_state, _) = new_state(db);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let first_value = serde_json::to_value(first_head).expect("first JSON");
+        let second_value = serde_json::to_value(second_head).expect("second JSON");
+        let first_barrier = std::sync::Arc::clone(&barrier);
+        let first = std::thread::spawn(move || {
+            first_barrier.wait();
+            post(&first_state, &first_value, Some(TEST_TOKEN))
+        });
+        let second = std::thread::spawn(move || {
+            barrier.wait();
+            post(&second_state, &second_value, Some(TEST_TOKEN))
+        });
+        (
+            first.join().expect("first POST"),
+            second.join().expect("second POST"),
+        )
+    }
+
+    #[test]
+    fn two_processes_preserve_retry_and_conflict_semantics() {
+        let identical_db = TempDb::new();
+        let head = chain(1, "race-identical")[0].clone();
+        let (first, second) = race_posts(&identical_db, head.clone(), head);
+        assert_eq!(first.status, 200, "{}", first.body);
+        assert_eq!(second.status, 200, "{}", second.body);
+        assert_eq!(first.body, second.body);
+        assert_eq!(ledger_row_count(&identical_db), 1);
+
+        let conflict_db = TempDb::new();
+        let original = chain(1, "race-original")[0].clone();
+        let mut conflict = original.clone();
+        conflict.chain_head = "f".repeat(64);
+        let (first, second) = race_posts(&conflict_db, original, conflict);
+        assert_eq!(
+            [first.status, second.status]
+                .iter()
+                .filter(|s| **s == 200)
+                .count(),
+            1
+        );
+        assert_eq!(
+            [first.status, second.status]
+                .iter()
+                .filter(|s| **s == 409)
+                .count(),
+            1
+        );
+        assert_eq!(ledger_row_count(&conflict_db), 1);
+    }
+
+    #[test]
+    fn failed_checkpoint_insert_rolls_back_policy() {
+        let db = TempDb::new();
+        let (state, _) = new_state(&db);
+        let conn = Connection::open(&db.0).expect("open ledger");
+        let before: String = conn
+            .query_row("SELECT group_concat(root_key_id || high_water_epoch || active_epoch || active_ed25519_pub || active_ml_dsa_65_pub) FROM witness_policy", [], |row| row.get(0))
+            .expect("policy before");
+        conn.execute_batch(
+            "CREATE TRIGGER reject_new_checkpoint BEFORE INSERT ON witnessed_checkpoints
+             BEGIN SELECT RAISE(ABORT, 'forced_insert_failure'); END;",
+        )
+        .expect("failure trigger");
+        let reply = post(
+            &state,
+            &serde_json::to_value(&chain(1, "insert-failure")[0]).expect("head"),
+            Some(TEST_TOKEN),
+        );
+        assert_eq!(reply.status, 500);
+        assert_eq!(ledger_row_count(&db), 0);
+        let after: String = conn
+            .query_row("SELECT group_concat(root_key_id || high_water_epoch || active_epoch || active_ed25519_pub || active_ml_dsa_65_pub) FROM witness_policy", [], |row| row.get(0))
+            .expect("policy after");
+        assert_eq!(before, after);
     }
 
     #[test]
