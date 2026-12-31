@@ -125,7 +125,11 @@ impl IssuerStateStore {
 
     pub fn load(&self) -> Result<Option<IssuerState>, String> {
         let previous = self.path.with_extension("previous.json");
-        if !self.path.exists() && previous.is_file() {
+        let temp = self.path.with_extension("tmp");
+        if !self.path.exists() && temp.is_file() {
+            fs::rename(&temp, &self.path)
+                .map_err(|e| format!("could not recover synced issuer state: {e}"))?;
+        } else if !self.path.exists() && previous.is_file() {
             fs::rename(&previous, &self.path)
                 .map_err(|e| format!("could not recover previous issuer state: {e}"))?;
         }
@@ -237,6 +241,32 @@ mod tests {
         assert_eq!(store.load().expect("load state"), Some(state.clone()));
         std::fs::rename(&path, dir.join("issuer-state.previous.json")).expect("simulate crash");
         assert_eq!(store.load().expect("recover previous"), Some(state));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_recovers_newest_synced_state_after_rename_crash() {
+        let dir =
+            std::env::temp_dir().join(format!("mirage-issuer-crash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let path = dir.join("issuer-state.json");
+        let store = IssuerStateStore::new(path.clone());
+        let old_state = sample_state();
+        store.commit(&old_state).expect("commit old state");
+        let mut new_state = old_state.clone();
+        new_state.records[0].epoch = 2;
+        let temp = path.with_extension("tmp");
+        std::fs::write(
+            &temp,
+            serde_json::to_vec_pretty(&new_state).expect("encode new state"),
+        )
+        .expect("write synced new state");
+        std::fs::rename(&path, path.with_extension("previous.json"))
+            .expect("simulate crash after preserving old state");
+
+        assert_eq!(store.load().expect("recover new state"), Some(new_state));
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
