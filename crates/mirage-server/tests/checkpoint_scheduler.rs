@@ -66,7 +66,7 @@ async fn start_witness(db_path: &Path) -> (String, Arc<WitnessState>, tokio::tas
     let (root_hex, ed, ml, cert) = fixture();
     let keys = OnlineSigningKeys::from_seeds(ed, ml).expect("keys from seeds");
     let state = Arc::new(
-        WitnessState::open(db_path, keys, cert.clone(), PUSH_TOKEN, root_hex)
+        WitnessState::open(db_path, keys, cert.clone(), PUSH_TOKEN, root_hex, 1)
             .expect("open witness state"),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
