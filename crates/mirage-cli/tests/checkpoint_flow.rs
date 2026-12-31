@@ -67,6 +67,34 @@ fn assert_contains_secrets(output: &Output, secrets: &[String]) {
     }
 }
 
+#[test]
+fn online_only_keygen_writes_no_root_material() {
+    let dir = TempDir::new();
+    let out = run_cli(&[
+        "checkpoint-online-keygen",
+        "--out-dir",
+        dir.0.to_str().expect("temp path"),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let keys = dir.path("online-keys.json");
+    let pubs = dir.path("online-pubs.json");
+    assert!(keys.is_file());
+    assert!(pubs.is_file());
+    assert!(!dir.path("root-secret.hex").exists());
+    assert!(!dir.path("root-cert.json").exists());
+    let raw = std::fs::read_to_string(pubs).expect("public keys");
+    let value: serde_json::Value = serde_json::from_str(&raw).expect("public JSON");
+    assert_eq!(value["ed25519_pub"].as_str().expect("ed").len(), 64);
+    assert_eq!(
+        value["ml_dsa_65_pub"].as_str().expect("ml").len(),
+        1_952 * 2
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_keygen_cert_audit_rewrite_rollback_and_hygiene() {
     let dir = TempDir::new();

@@ -98,6 +98,41 @@ pub struct KeygenSummary {
     pub root_cert_path: PathBuf,
 }
 
+fn write_online_key_files(
+    out_dir: &Path,
+    online: &OnlineSigningKeys,
+) -> Result<(PathBuf, PathBuf), String> {
+    let (ed_seed, ml_seed) = online.export_seeds();
+    let keys_text = serde_json::to_string_pretty(&serde_json::json!({
+        "ed25519_seed": hex_encode(&ed_seed),
+        "ml_dsa_65_seed": hex_encode(&ml_seed),
+    }))
+    .map_err(|e| format!("could not encode online key file: {e}"))?;
+    let (ed_pub, ml_pub) = online.verifying_keys().public_hex();
+    let pubs_text = serde_json::to_string_pretty(&serde_json::json!({
+        "ed25519_pub": ed_pub,
+        "ml_dsa_65_pub": ml_pub,
+    }))
+    .map_err(|e| format!("could not encode online public key file: {e}"))?;
+    let keys_path = out_dir.join("online-keys.json");
+    let pubs_path = out_dir.join("online-pubs.json");
+    write_new_file(&keys_path, keys_text.as_bytes(), true)?;
+    write_new_file(&pubs_path, pubs_text.as_bytes(), false)?;
+    Ok((keys_path, pubs_path))
+}
+
+pub fn run_online_keygen(out_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    fs::create_dir_all(out_dir).map_err(|e| {
+        format!(
+            "could not create output directory {}: {e}",
+            out_dir.display()
+        )
+    })?;
+    let online =
+        OnlineSigningKeys::generate().map_err(|e| format!("online key generation failed: {e}"))?;
+    write_online_key_files(out_dir, &online)
+}
+
 /// Generate an offline SLH-DSA root and an online witness key bundle. The
 /// initial `RootCert` is also issued locally so the operator has a complete
 /// starting set; `cert_issue` later re-issues from exported public keys only.
@@ -137,30 +172,7 @@ pub fn run_keygen(out_dir: &Path, days: u64, label: &str) -> Result<KeygenSummar
         root.verifying_key_hex().as_bytes(),
         false,
     )?;
-    let (ed_seed, ml_seed) = online.export_seeds();
-    let keys_json = serde_json::json!({
-        "ed25519_seed": hex_encode(&ed_seed),
-        "ml_dsa_65_seed": hex_encode(&ml_seed),
-    });
-    let keys_text = serde_json::to_string_pretty(&keys_json)
-        .map_err(|e| format!("could not encode online key file: {e}"))?;
-    write_new_file(
-        &out_dir.join("online-keys.json"),
-        keys_text.as_bytes(),
-        true,
-    )?;
-    let (ed_pub, ml_pub) = online.verifying_keys().public_hex();
-    let pubs_json = serde_json::json!({
-        "ed25519_pub": ed_pub,
-        "ml_dsa_65_pub": ml_pub,
-    });
-    let pubs_text = serde_json::to_string_pretty(&pubs_json)
-        .map_err(|e| format!("could not encode online public key file: {e}"))?;
-    write_new_file(
-        &out_dir.join("online-pubs.json"),
-        pubs_text.as_bytes(),
-        false,
-    )?;
+    write_online_key_files(out_dir, &online)?;
     let cert_path = out_dir.join("root-cert.json");
     let cert_text = serde_json::to_string_pretty(&cert)
         .map_err(|e| format!("could not encode root certificate: {e}"))?;

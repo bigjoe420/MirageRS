@@ -24,6 +24,8 @@ USAGE:
     mirage-cli --export-detections [--session ID]  Export mapped detection JSON for a recorded session
     mirage-cli checkpoint-keygen --out-dir DIR [--days N] [--label TEXT]
                                                  Generate offline SLH-DSA root + online keys and initial RootCert (0600 secret files)
+    mirage-cli checkpoint-online-keygen --out-dir DIR
+                                                 Generate online witness keys only, without an offline root or RootCert
     mirage-cli checkpoint-cert-issue --root-sk FILE --online-pubs FILE --out FILE [--days N] [--label TEXT]
                                                  Issue a RootCert from public keys only (online private keys never needed)
     mirage-cli verify-witness --db FILE --root-pub HEX_OR_FILE (--witness-url URL | --export FILE)
@@ -96,6 +98,16 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("checkpoint-online-keygen") | Some("online-keygen") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            match run_online_keygen_cli(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mirage-cli checkpoint-online-keygen: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Some("checkpoint-cert-issue") | Some("cert-issue") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             match run_cert_issue_cli(&args) {
@@ -156,6 +168,21 @@ fn run_keygen_cli(args: &[String]) -> Result<(), String> {
         summary.root_pub_hex
     );
     println!("checkpoint-keygen: copy online-keys.json and root-cert.json to the witness host; keep root-secret.hex offline");
+    Ok(())
+}
+
+fn run_online_keygen_cli(args: &[String]) -> Result<(), String> {
+    let map = checkpoint::parse_flags(args, &["--out-dir"])?;
+    let out_dir = std::path::PathBuf::from(checkpoint::required_flag(&map, "--out-dir")?);
+    let (keys, pubs) = checkpoint::run_online_keygen(&out_dir)?;
+    println!(
+        "checkpoint-online-keygen: wrote private keys to {}",
+        keys.display()
+    );
+    println!(
+        "checkpoint-online-keygen: wrote public keys to {}",
+        pubs.display()
+    );
     Ok(())
 }
 
