@@ -13,11 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mirage_core::checkpoint::{validate_checkpoint_transition, CheckpointHead};
+use crate::issuer::{IssuanceRecord, IssuerState, IssuerStateStore, ISSUER_STATE_VERSION};
+use mirage_core::checkpoint::{sha256_hex, validate_checkpoint_transition, CheckpointHead};
 use mirage_core::store::EventStore;
 use mirage_pq::{
-    hex_encode, OfflineRootKeypair, OnlineSigningKeys, OnlineVerifyingKeys, SignedCheckpoint,
-    SignedRootCert,
+    hex_encode, OfflineRootKeypair, OnlineSigningKeys, OnlineVerifyingKeys,
+    SignedCheckpoint, SignedRootCert,
 };
 use reqwest::Url;
 
@@ -90,6 +91,26 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn signed_cert_digest(cert: &SignedRootCert) -> Result<String, String> {
+    let value = serde_json::to_value(cert)
+        .map_err(|e| format!("could not encode root certificate digest: {e}"))?;
+    let bytes = serde_json::to_vec(&value)
+        .map_err(|e| format!("could not canonicalize root certificate digest: {e}"))?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn issuance_record(cert: &SignedRootCert, legacy: bool) -> Result<IssuanceRecord, String> {
+    Ok(IssuanceRecord {
+        epoch: cert.cert.key_epoch,
+        ed25519_pub: cert.cert.ed25519_pub.clone(),
+        ml_dsa_65_pub: cert.cert.ml_dsa_65_pub.clone(),
+        not_before_unix: cert.cert.not_before_unix,
+        not_after_unix: cert.cert.not_after_unix,
+        cert_digest: signed_cert_digest(cert)?,
+        legacy,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +194,13 @@ pub fn run_keygen(out_dir: &Path, days: u64, label: &str) -> Result<KeygenSummar
         false,
     )?;
     write_online_key_files(out_dir, &online)?;
+    let issuer_state = IssuerState {
+        version: ISSUER_STATE_VERSION,
+        root_key_id: root.root_key_id(),
+        active_legacy_epoch1: None,
+        records: vec![issuance_record(&cert, false)?],
+    };
+    IssuerStateStore::new(out_dir.join("root-issuer-state.json")).commit(&issuer_state)?;
     let cert_path = out_dir.join("root-cert.json");
     let cert_text = serde_json::to_string_pretty(&cert)
         .map_err(|e| format!("could not encode root certificate: {e}"))?;
@@ -183,13 +211,28 @@ pub fn run_keygen(out_dir: &Path, days: u64, label: &str) -> Result<KeygenSummar
     })
 }
 
+pub struct CertIssueRequest<'a> {
+    pub days: u64,
+    pub label: &'a str,
+    pub out_path: &'a Path,
+    pub issuer_state_path: &'a Path,
+    pub epoch: u64,
+    pub rotate: bool,
+}
+
 pub fn run_cert_issue(
     root_sk_path: &Path,
     online_pubs_path: &Path,
-    days: u64,
-    label: &str,
-    out_path: &Path,
+    request: CertIssueRequest<'_>,
 ) -> Result<SignedRootCert, String> {
+    let CertIssueRequest {
+        days,
+        label,
+        out_path,
+        issuer_state_path,
+        epoch,
+        rotate,
+    } = request;
     if !(1..=3650).contains(&days) {
         return Err("--days must be between 1 and 3650".to_string());
     }
@@ -212,11 +255,21 @@ pub fn run_cert_issue(
         .ok_or_else(|| "online public key file lacks ml_dsa_65_pub".to_string())?;
     let online_vk = OnlineVerifyingKeys::from_hex(ed_pub, ml_pub)
         .map_err(|e| format!("invalid online public keys: {e}"))?;
+    let store = IssuerStateStore::new(issuer_state_path.to_path_buf());
+    let _issuer_guard = store.acquire()?;
+    let mut issuer_state = store.load()?.ok_or_else(|| {
+        "issuer state is missing; use initial keygen or explicit legacy import first".to_string()
+    })?;
+    if issuer_state.root_key_id != root.root_key_id() {
+        return Err("issuer state root_key_id does not match the offline root".to_string());
+    }
+    let online_pair = (ed_pub.to_string(), ml_pub.to_string());
+    issuer_state.validate_new_binding(epoch, rotate, &online_pair)?;
     let now = now_unix();
     let cert = root
         .issue_root_cert(
             &online_vk,
-            1,
+            epoch,
             now - 300,
             now.saturating_add(days as i64 * 86_400),
             label,
@@ -224,7 +277,13 @@ pub fn run_cert_issue(
         .map_err(|e| format!("root certificate issuance failed: {e}"))?;
     let cert_text = serde_json::to_string_pretty(&cert)
         .map_err(|e| format!("could not encode root certificate: {e}"))?;
-    write_new_file(out_path, cert_text.as_bytes(), false)?;
+    issuer_state.records.push(issuance_record(&cert, false)?);
+    store.commit_locked(&issuer_state)?;
+    write_new_file(out_path, cert_text.as_bytes(), false).map_err(|e| {
+        format!(
+            "issuer state was advanced but certificate output failed; this epoch may be burned: {e}"
+        )
+    })?;
     Ok(cert)
 }
 

@@ -95,6 +95,64 @@ fn online_only_keygen_writes_no_root_material() {
     );
 }
 
+#[test]
+fn cert_issue_requires_explicit_epoch_and_rotate() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let initial = run_cli(&[
+        "checkpoint-keygen",
+        "--out-dir",
+        root_dir.to_str().expect("root path"),
+    ]);
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let rotated_dir = dir.path("rotated");
+    assert!(run_cli(&[
+        "checkpoint-online-keygen",
+        "--out-dir",
+        rotated_dir.to_str().expect("rotated path"),
+    ])
+    .status
+    .success());
+    let root_sk = root_dir.join("root-secret.hex");
+    let pubs = rotated_dir.join("online-pubs.json");
+    let cert_out = dir.path("epoch2.json");
+    let common = [
+        "checkpoint-cert-issue",
+        "--root-sk",
+        root_sk.to_str().expect("root sk"),
+        "--online-pubs",
+        pubs.to_str().expect("pubs"),
+        "--out",
+        cert_out.to_str().expect("cert out"),
+        "--epoch",
+        "2",
+    ];
+    let refused = run_cli(&common);
+    assert!(!refused.status.success());
+    assert!(!cert_out.exists());
+    let mut rotated_args = common.to_vec();
+    rotated_args.push("--rotate");
+    let rotated = run_cli(&rotated_args);
+    assert!(
+        rotated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    let cert: SignedRootCert =
+        serde_json::from_str(&std::fs::read_to_string(&cert_out).expect("read rotated cert"))
+            .expect("rotated cert JSON");
+    assert_eq!(cert.cert.key_epoch, 2);
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root_dir.join("root-issuer-state.json")).expect("state"),
+    )
+    .expect("state JSON");
+    assert_eq!(state["records"].as_array().expect("records").len(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_keygen_cert_audit_rewrite_rollback_and_hygiene() {
     let dir = TempDir::new();
@@ -181,6 +239,8 @@ async fn cli_keygen_cert_audit_rewrite_rollback_and_hygiene() {
         keys_dir.join("online-pubs.json").to_str().expect("path"),
         "--out",
         cert2_path.to_str().expect("path"),
+        "--epoch",
+        "1",
         "--days",
         "15",
         "--label",

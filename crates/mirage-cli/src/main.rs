@@ -14,6 +14,7 @@ use mirage_server::session::Session;
 
 mod checkpoint;
 mod detection;
+mod issuer;
 mod tail;
 
 const USAGE: &str = "mirage-cli: MirageRS operator console
@@ -26,7 +27,7 @@ USAGE:
                                                  Generate offline SLH-DSA root + online keys and initial RootCert (0600 secret files)
     mirage-cli checkpoint-online-keygen --out-dir DIR
                                                  Generate online witness keys only, without an offline root or RootCert
-    mirage-cli checkpoint-cert-issue --root-sk FILE --online-pubs FILE --out FILE [--days N] [--label TEXT]
+    mirage-cli checkpoint-cert-issue --root-sk FILE --online-pubs FILE --out FILE --epoch N [--issuer-state FILE] [--rotate] [--days N] [--label TEXT]
                                                  Issue a RootCert from public keys only (online private keys never needed)
     mirage-cli verify-witness --db FILE --root-pub HEX_OR_FILE (--witness-url URL | --export FILE)
                                                  Audit a database copy against externally witnessed checkpoints
@@ -187,19 +188,57 @@ fn run_online_keygen_cli(args: &[String]) -> Result<(), String> {
 }
 
 fn run_cert_issue_cli(args: &[String]) -> Result<(), String> {
+    let rotate_count = args.iter().filter(|arg| arg.as_str() == "--rotate").count();
+    if rotate_count > 1 {
+        return Err("duplicate argument '--rotate'".to_string());
+    }
+    let rotate = rotate_count == 1;
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|arg| arg.as_str() != "--rotate")
+        .cloned()
+        .collect();
     let map = checkpoint::parse_flags(
-        args,
-        &["--root-sk", "--online-pubs", "--out", "--days", "--label"],
+        &filtered,
+        &[
+            "--root-sk",
+            "--online-pubs",
+            "--out",
+            "--days",
+            "--label",
+            "--epoch",
+            "--issuer-state",
+        ],
     )?;
     let root_sk = std::path::PathBuf::from(checkpoint::required_flag(&map, "--root-sk")?);
     let online_pubs = std::path::PathBuf::from(checkpoint::required_flag(&map, "--online-pubs")?);
     let out = std::path::PathBuf::from(checkpoint::required_flag(&map, "--out")?);
+    let epoch = checkpoint::required_flag(&map, "--epoch")?
+        .parse::<u64>()
+        .ok()
+        .filter(|epoch| *epoch > 0 && *epoch <= i64::MAX as u64)
+        .ok_or_else(|| "--epoch must be an integer in 1..=i64::MAX".to_string())?;
+    let issuer_state = map
+        .get("--issuer-state")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root_sk.with_file_name("root-issuer-state.json"));
     let days = parse_days(&map)?;
     let label = map
         .get("--label")
         .map(String::as_str)
         .unwrap_or("mirage-root");
-    checkpoint::run_cert_issue(&root_sk, &online_pubs, days, label, &out)?;
+    checkpoint::run_cert_issue(
+        &root_sk,
+        &online_pubs,
+        checkpoint::CertIssueRequest {
+            days,
+            label,
+            out_path: &out,
+            issuer_state_path: &issuer_state,
+            epoch,
+            rotate,
+        },
+    )?;
     println!("checkpoint-cert-issue: wrote RootCert to {}", out.display());
     Ok(())
 }
