@@ -1512,6 +1512,7 @@ async fn cli_keygen_cert_audit_rewrite_rollback_and_hygiene() {
         None,
         Some(PUSH_TOKEN),
         Some(&root_pub),
+        None,
     )
     .expect("cfg")
     .expect("enabled");
@@ -1580,7 +1581,43 @@ async fn cli_keygen_cert_audit_rewrite_rollback_and_hygiene() {
         .join("\n");
     std::fs::write(&export_jsonl_path, jsonl).expect("write jsonl");
 
+    let stale_epoch = run_tracked(&[
+        "verify-witness",
+        "--db",
+        decoy_db.to_str().expect("path"),
+        "--root-pub",
+        &root_pub,
+        "--export",
+        export_json_path.to_str().expect("path"),
+        "--min-epoch",
+        "2",
+    ]);
+    assert!(!stale_epoch.status.success());
+    assert!(String::from_utf8_lossy(&stale_epoch.stderr).contains("epoch_below_minimum"));
+    assert!(!String::from_utf8_lossy(&stale_epoch.stdout).contains("verify-witness: PASS"));
+    for invalid in ["0", "-1", "abc", "9223372036854775808"] {
+        let output = run_tracked(&[
+            "verify-witness",
+            "--db",
+            decoy_db.to_str().expect("path"),
+            "--root-pub",
+            &root_pub,
+            "--export",
+            export_json_path.to_str().expect("path"),
+            "--min-epoch",
+            invalid,
+        ]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("--min-epoch must be an integer in 1..=i64::MAX"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("verify-witness: PASS"));
+    }
+
     // 5. verify-witness PASS: URL pull, root-pub file, JSON array export, JSONL export.
+    let expected_final_digest = mirage_core::checkpoint::checkpoint_digest_hex(
+        &envelopes.last().expect("last envelope").checkpoint,
+    )
+    .expect("final digest");
     let decoy_str = decoy_db.to_str().expect("path");
     let before_bytes = std::fs::read(&decoy_db).expect("read original before");
     for args in [
@@ -1619,6 +1656,8 @@ async fn cli_keygen_cert_audit_rewrite_rollback_and_hygiene() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("verify-witness: PASS"));
+        assert!(String::from_utf8_lossy(&out.stdout)
+            .contains(&format!("final_checkpoint_digest={expected_final_digest}")));
     }
     assert_eq!(
         std::fs::read(&decoy_db).expect("read original after"),

@@ -14,8 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::issuer::{IssuanceRecord, IssuerState, IssuerStateStore, ISSUER_STATE_VERSION};
-use mirage_core::checkpoint::{sha256_hex, validate_checkpoint_transition, CheckpointHead};
+use mirage_core::checkpoint::{
+    checkpoint_digest_hex, sha256_hex, validate_checkpoint_transition, CheckpointHead,
+};
 use mirage_core::store::EventStore;
+use mirage_pq::epoch::{validate_epoch, EpochTracker};
 use mirage_pq::{
     hex_encode, verify_root_cert, OfflineRootKeypair, OnlineSigningKeys, OnlineVerifyingKeys,
     SignedCheckpoint, SignedRootCert,
@@ -447,6 +450,7 @@ pub struct VerifyOutcome {
     pub first_head_rowid: u64,
     pub last_head_rowid: u64,
     pub last_checkpoint_seq: u64,
+    pub final_checkpoint_digest: String,
 }
 
 struct TempAuditDir(PathBuf);
@@ -612,7 +616,9 @@ pub async fn verify_witness(
     db_path: &Path,
     root_pub_arg: &str,
     source: VerifySource,
+    min_epoch: u64,
 ) -> Result<VerifyOutcome, String> {
+    validate_epoch(min_epoch).map_err(|error| error.to_string())?;
     let root_pub_hex = resolve_root_pub(root_pub_arg)?;
     if !db_path.is_file() {
         return Err(format!(
@@ -660,6 +666,7 @@ pub async fn verify_witness(
     let store = EventStore::open(&copy_path)
         .map_err(|e| format!("could not reopen temporary database copy: {e}"))?;
     let mut prev: Option<&CheckpointHead> = None;
+    let mut epoch_tracker = EpochTracker::default();
     for env in &envelopes {
         let seq = env.checkpoint.checkpoint_seq;
         let rowid = env.checkpoint.head_rowid;
@@ -671,6 +678,13 @@ pub async fn verify_witness(
         env.verify(&root_pub_hex).map_err(|e| {
             format!("checkpoint_seq {seq} (head_rowid {rowid}) signature/certificate verification failed: {e}")
         })?;
+        epoch_tracker
+            .accept(&env.checkpoint.store_id, &env.root_cert, min_epoch)
+            .map_err(|error| {
+                format!(
+                    "checkpoint_seq {seq} (head_rowid {rowid}) certificate epoch policy failed: {error}"
+                )
+            })?;
         validate_checkpoint_transition(prev, &env.checkpoint).map_err(|e| {
             format!("checkpoint_seq {seq} (head_rowid {rowid}) chain transition invalid: {e}")
         })?;
@@ -714,12 +728,15 @@ pub async fn verify_witness(
         }
     }
 
+    let final_checkpoint_digest = checkpoint_digest_hex(last)
+        .map_err(|error| format!("could not encode final checkpoint digest: {error}"))?;
     Ok(VerifyOutcome {
         store_id,
         checkpoint_count: envelopes.len(),
         first_head_rowid: envelopes[0].checkpoint.head_rowid,
         last_head_rowid: last.head_rowid,
         last_checkpoint_seq: last.checkpoint_seq,
+        final_checkpoint_digest,
     })
 }
 

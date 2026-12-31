@@ -68,7 +68,9 @@ Server push is off by default (`MIRAGE_CHECKPOINT_INTERVAL_SECS` unset or
 (a full `/v1/checkpoints` URL on a literal loopback IP, or matching an exact
 `MIRAGE_WITNESS_ALLOWED_URL` exception), `MIRAGE_WITNESS_PUSH_TOKEN` (at least
 32 ASCII graphic characters), and `MIRAGE_WITNESS_ROOT_PUB` (64 lowercase
-hex characters). The server uses a dedicated `EventStore` handle, disables
+hex characters). `MIRAGE_WITNESS_MIN_EPOCH` independently sets the minimum
+certificate epoch accepted by the decoy server and defaults to `1`; valid values
+are in `1..=i64::MAX`. The server uses a dedicated `EventStore` handle, disables
 ambient proxies and redirects, caps response bodies at 512 KiB, verifies the
 returned `SignedCheckpoint` locally before treating it as witnessed, and on
 restart reconciles from the witness `GET /v1/head` ledger rather than local
@@ -77,6 +79,11 @@ the worker recomputes the previous witnessed prefix from raw row bytes and
 halts on divergence. At most one request is in flight and missed ticks
 coalesce. If the local database `head_rowid` falls below the witness's
 witnessed `head_rowid` (rollback), auto-push halts and logs a loud alert.
+The worker also halts on a per-store checkpoint sequence or certificate epoch
+regression, a same-epoch key conflict, cross-epoch key-component reuse, a head or
+receipt below its configured floor, or a sanitized `stale_signer` response.
+These conditions require investigation before restart. Ordinary transport
+failures remain nonterminal and leave an explicitly unwitnessed local tail.
 
 For every externally witnessed prefix, this protects against undetected row
 edit, deletion, insertion, reordering, and rollback to an older database file
@@ -85,7 +92,14 @@ attacker cannot re-sign forged history because the signing keys live on the
 witness host. Verification is auditor-driven (`mirage-cli verify-witness`)
 against a caller-pinned root public key and envelopes pulled from the witness
 (or an exported file); `chain_head` is recomputed from stored row bytes, never
-trusted from the cached column. Exact residual limits remain:
+trusted from the cached column. Use `--min-epoch N` to reject otherwise valid
+history below an operator floor during incident audit. The audit verifies every
+certificate and both signatures, enforces per-store epoch and key-binding
+progression, validates checkpoint ordering, then compares the complete witnessed
+prefix with a private copy of the evidence database. A successful PASS line ends
+with `final_checkpoint_digest=<64 lowercase hex>`, the domain-separated digest of
+the last fully validated checkpoint rather than a hash of envelope JSON. Failed
+audits return nonzero and never print PASS. Exact residual limits remain:
 
 - Un-witnessed tail window: rows written after the last successful checkpoint
   are not externally anchored. Shortening the interval narrows but never
@@ -154,7 +168,7 @@ controls also determine who can read witnessed checkpoint metadata.
   --cert /secure/keys/latest-cert.json --min-epoch 2
 # Audit a DB copy against envelopes pulled directly from the witness (or --export FILE):
 ./target/debug/mirage-cli verify-witness --db /evidence/decoy.db \
-  --root-pub "$(cat /secure/keys/root-pub.hex)" --witness-url http://127.0.0.1:9787
+  --root-pub "$(cat /secure/keys/root-pub.hex)" --witness-url http://127.0.0.1:9787 --min-epoch 2
 ```
 
 Set the live witness floor explicitly during deployment or recovery:

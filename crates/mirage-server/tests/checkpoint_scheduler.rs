@@ -84,6 +84,7 @@ fn worker_config(base_url: &str) -> CheckpointConfig {
         None,
         Some(PUSH_TOKEN),
         Some(&fixture().0),
+        None,
     )
     .expect("valid config")
     .expect("enabled")
@@ -300,6 +301,7 @@ async fn witness_down_never_blocks_or_changes_mcp_requests_or_leaks_secrets() {
         None,
         Some(PUSH_TOKEN),
         Some(&fixture().0),
+        None,
     )
     .expect("valid")
     .expect("enabled");
@@ -408,6 +410,7 @@ async fn oversized_witness_response_is_never_marked_witnessed() {
         None,
         Some(PUSH_TOKEN),
         Some(&fixture().0),
+        None,
     )
     .expect("cfg")
     .expect("enabled");
@@ -420,4 +423,120 @@ async fn oversized_witness_response_is_never_marked_witnessed() {
         "got {outcome:?}"
     );
     fake_task.abort();
+}
+
+#[tokio::test]
+async fn worker_halts_on_head_below_minimum_epoch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake witness");
+    let addr = listener.local_addr().expect("addr");
+    let dir = TempDir::new("epoch-floor");
+    let db_path = dir.path("decoy.db");
+    let store = EventStore::open(&db_path).expect("open store");
+    let snapshot = store.checkpoint_snapshot().expect("snapshot");
+    let head = mirage_core::checkpoint::CheckpointHead {
+        checkpoint_version: 1,
+        alg_suite: "ed25519+ml-dsa-65/v1".to_string(),
+        store_id: snapshot.store_id.clone(),
+        checkpoint_seq: 1,
+        head_rowid: snapshot.head_rowid,
+        chain_head: snapshot.chain_head.clone(),
+        prev_checkpoint_digest: mirage_core::checkpoint::genesis_checkpoint_digest(
+            &snapshot.store_id,
+        ),
+        interval_secs: 5,
+        created_at_unix: 1_800_000_000,
+    };
+    let (root_hex, ed, ml, cert) = fixture();
+    let keys = OnlineSigningKeys::from_seeds(ed, ml).expect("keys");
+    let body = serde_json::to_string(
+        &keys
+            .sign_checkpoint(head, cert.clone())
+            .expect("signed head"),
+    )
+    .expect("body");
+    let task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = vec![0u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    let cfg = CheckpointConfig::parse_config(
+        Some("5"),
+        Some(&format!("http://{addr}/v1/checkpoints")),
+        None,
+        Some(PUSH_TOKEN),
+        Some(root_hex),
+        Some("2"),
+    )
+    .expect("config")
+    .expect("enabled");
+    let mut worker = CheckpointWorker::new(cfg).expect("worker");
+    let outcome = worker.step(snapshot, &db_path).await;
+    assert!(
+        matches!(outcome, CheckpointStep::Halted { .. }),
+        "{outcome:?}"
+    );
+    task.await.expect("fake witness");
+}
+
+#[tokio::test]
+async fn worker_halts_on_stale_signer_response() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake witness");
+    let addr = listener.local_addr().expect("addr");
+    let task = tokio::spawn(async move {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0u8; 8192];
+                let n = stream.read(&mut request).await.expect("read");
+                let is_head = String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/head");
+                let (status, body) = if is_head {
+                    ("404 Not Found", "{\"error\":\"no_checkpoints\"}")
+                } else {
+                    ("503 Service Unavailable", "{\"error\":\"stale_signer\"}")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        }
+    });
+    let dir = TempDir::new("stale-signer");
+    let db_path = dir.path("decoy.db");
+    let mut store = EventStore::open(&db_path).expect("open store");
+    append_rows(&mut store, "s:stale", 1);
+    let cfg = CheckpointConfig::parse_config(
+        Some("5"),
+        Some(&format!("http://{addr}/v1/checkpoints")),
+        None,
+        Some(PUSH_TOKEN),
+        Some(&fixture().0),
+        None,
+    )
+    .expect("config")
+    .expect("enabled");
+    let mut worker = CheckpointWorker::new(cfg).expect("worker");
+    let outcome = worker
+        .step(store.checkpoint_snapshot().expect("snapshot"), &db_path)
+        .await;
+    assert!(
+        matches!(outcome, CheckpointStep::Halted { .. }),
+        "{outcome:?}"
+    );
+    task.await.expect("fake witness");
 }
