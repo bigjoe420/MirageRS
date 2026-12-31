@@ -29,6 +29,8 @@ USAGE:
                                                  Generate online witness keys only, without an offline root or RootCert
     mirage-cli checkpoint-cert-issue --root-sk FILE --online-pubs FILE --out FILE --epoch N [--issuer-state FILE] [--rotate] [--days N] [--label TEXT]
                                                  Issue a RootCert from public keys only (online private keys never needed)
+    mirage-cli checkpoint-cert-import --root-sk FILE --cert FILE [--issuer-state FILE] [--active]
+                                                 Import and verify a legacy epoch-1 RootCert into issuer state
     mirage-cli verify-witness --db FILE --root-pub HEX_OR_FILE (--witness-url URL | --export FILE)
                                                  Audit a database copy against externally witnessed checkpoints
     mirage-cli --help                              Show this text
@@ -115,6 +117,16 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("mirage-cli checkpoint-cert-issue: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("checkpoint-cert-import") | Some("cert-import") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            match run_cert_import_cli(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mirage-cli checkpoint-cert-import: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -240,6 +252,28 @@ fn run_cert_issue_cli(args: &[String]) -> Result<(), String> {
         },
     )?;
     println!("checkpoint-cert-issue: wrote RootCert to {}", out.display());
+    Ok(())
+}
+
+fn run_cert_import_cli(args: &[String]) -> Result<(), String> {
+    let active_count = args.iter().filter(|arg| arg.as_str() == "--active").count();
+    if active_count > 1 {
+        return Err("duplicate argument '--active'".to_string());
+    }
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|arg| arg.as_str() != "--active")
+        .cloned()
+        .collect();
+    let map = checkpoint::parse_flags(&filtered, &["--root-sk", "--cert", "--issuer-state"])?;
+    let root_sk = std::path::PathBuf::from(checkpoint::required_flag(&map, "--root-sk")?);
+    let cert = std::path::PathBuf::from(checkpoint::required_flag(&map, "--cert")?);
+    let issuer_state = map
+        .get("--issuer-state")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root_sk.with_file_name("root-issuer-state.json"));
+    checkpoint::run_cert_import(&root_sk, &cert, &issuer_state, active_count == 1)?;
+    println!("checkpoint-cert-import: imported verified legacy epoch-1 certificate");
     Ok(())
 }
 

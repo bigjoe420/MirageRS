@@ -17,7 +17,7 @@ use crate::issuer::{IssuanceRecord, IssuerState, IssuerStateStore, ISSUER_STATE_
 use mirage_core::checkpoint::{sha256_hex, validate_checkpoint_transition, CheckpointHead};
 use mirage_core::store::EventStore;
 use mirage_pq::{
-    hex_encode, OfflineRootKeypair, OnlineSigningKeys, OnlineVerifyingKeys,
+    hex_encode, verify_root_cert, OfflineRootKeypair, OnlineSigningKeys, OnlineVerifyingKeys,
     SignedCheckpoint, SignedRootCert,
 };
 use reqwest::Url;
@@ -285,6 +285,57 @@ pub fn run_cert_issue(
         )
     })?;
     Ok(cert)
+}
+
+pub fn run_cert_import(
+    root_sk_path: &Path,
+    cert_path: &Path,
+    issuer_state_path: &Path,
+    active: bool,
+) -> Result<(), String> {
+    let sk_hex = fs::read_to_string(root_sk_path)
+        .map_err(|e| format!("could not read root secret key file: {e}"))?;
+    let root =
+        OfflineRootKeypair::from_secret_bytes(decode_lower_hex("root secret key", sk_hex.trim())?)
+            .map_err(|e| format!("invalid root secret key: {e}"))?;
+    let cert_text = fs::read_to_string(cert_path)
+        .map_err(|e| format!("could not read root certificate: {e}"))?;
+    let cert: SignedRootCert = serde_json::from_str(&cert_text)
+        .map_err(|_| "root certificate is not valid SignedRootCert JSON".to_string())?;
+    verify_root_cert(&root.verifying_key_hex(), &cert, None)
+        .map_err(|e| format!("legacy certificate failed root verification: {e}"))?;
+    if cert.cert.key_epoch != 1 {
+        return Err("legacy import accepts only epoch-1 certificates".to_string());
+    }
+    let record = issuance_record(&cert, true)?;
+    let store = IssuerStateStore::new(issuer_state_path.to_path_buf());
+    let _issuer_guard = store.acquire()?;
+    let mut state = store.load()?.unwrap_or_else(|| IssuerState {
+        version: ISSUER_STATE_VERSION,
+        root_key_id: root.root_key_id(),
+        active_legacy_epoch1: None,
+        records: Vec::new(),
+    });
+    if state.root_key_id != root.root_key_id() {
+        return Err("issuer state root_key_id does not match the offline root".to_string());
+    }
+    if !state
+        .records
+        .iter()
+        .any(|existing| existing.cert_digest == record.cert_digest)
+    {
+        state.records.push(record.clone());
+    }
+    if active {
+        state.active_legacy_epoch1 = Some(record.cert_digest);
+    }
+    if state.active_legacy_epoch1.is_none() {
+        return Err(
+            "legacy import requires --active to select the sole renewable epoch-1 binding"
+                .to_string(),
+        );
+    }
+    store.commit_locked(&state)
 }
 
 pub enum VerifySource {

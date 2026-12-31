@@ -6,7 +6,10 @@ use std::sync::Arc;
 use mirage_core::checkpoint::sha256_row_checksum;
 use mirage_core::store::EventStore;
 use mirage_core::EventKind;
-use mirage_pq::{verify_root_cert, OnlineSigningKeys, SignedCheckpoint, SignedRootCert};
+use mirage_pq::{
+    verify_root_cert, OfflineRootKeypair, OnlineSigningKeys, OnlineVerifyingKeys, SignedCheckpoint,
+    SignedRootCert,
+};
 use mirage_server::checkpoint::{CheckpointConfig, CheckpointStep, CheckpointWorker};
 use mirage_witness::server::serve_listener;
 use mirage_witness::WitnessState;
@@ -151,6 +154,100 @@ fn cert_issue_requires_explicit_epoch_and_rotate() {
     )
     .expect("state JSON");
     assert_eq!(state["records"].as_array().expect("records").len(), 2);
+}
+
+#[test]
+fn legacy_import_requires_an_explicit_active_binding() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    assert!(run_cli(&[
+        "checkpoint-keygen",
+        "--out-dir",
+        root_dir.to_str().expect("root path"),
+    ])
+    .status
+    .success());
+    let other_dir = dir.path("other");
+    assert!(run_cli(&[
+        "checkpoint-online-keygen",
+        "--out-dir",
+        other_dir.to_str().expect("other path"),
+    ])
+    .status
+    .success());
+    let root_sk = root_dir.join("root-secret.hex");
+    let root = OfflineRootKeypair::from_secret_bytes(hex_decode(
+        std::fs::read_to_string(&root_sk)
+            .expect("root secret")
+            .trim(),
+    ))
+    .expect("root key");
+    let pubs: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(other_dir.join("online-pubs.json")).expect("pubs"),
+    )
+    .expect("pubs JSON");
+    let online = OnlineVerifyingKeys::from_hex(
+        pubs["ed25519_pub"].as_str().expect("ed"),
+        pubs["ml_dsa_65_pub"].as_str().expect("ml"),
+    )
+    .expect("online verifying keys");
+    let other_cert = root
+        .issue_root_cert(&online, 1, 1_700_000_000, 1_950_000_000, "legacy-other")
+        .expect("other legacy cert");
+    let other_cert_path = dir.path("legacy-other.json");
+    std::fs::write(
+        &other_cert_path,
+        serde_json::to_vec_pretty(&other_cert).expect("cert JSON"),
+    )
+    .expect("write other cert");
+    let state = root_dir.join("root-issuer-state.json");
+    std::fs::remove_file(&state).expect("simulate legacy state absence");
+    let initial_cert = root_dir.join("root-cert.json");
+    let refused = run_cli(&[
+        "checkpoint-cert-import",
+        "--root-sk",
+        root_sk.to_str().expect("root sk"),
+        "--cert",
+        initial_cert.to_str().expect("initial cert"),
+    ]);
+    assert!(!refused.status.success());
+    let imported = run_cli(&[
+        "checkpoint-cert-import",
+        "--root-sk",
+        root_sk.to_str().expect("root sk"),
+        "--cert",
+        initial_cert.to_str().expect("initial cert"),
+        "--active",
+    ]);
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert!(run_cli(&[
+        "checkpoint-cert-import",
+        "--root-sk",
+        root_sk.to_str().expect("root sk"),
+        "--cert",
+        other_cert_path.to_str().expect("other cert"),
+    ])
+    .status
+    .success());
+    let non_active_renewal = run_cli(&[
+        "checkpoint-cert-issue",
+        "--root-sk",
+        root_sk.to_str().expect("root sk"),
+        "--online-pubs",
+        other_dir
+            .join("online-pubs.json")
+            .to_str()
+            .expect("other pubs"),
+        "--out",
+        dir.path("forbidden.json").to_str().expect("forbidden"),
+        "--epoch",
+        "1",
+    ]);
+    assert!(!non_active_renewal.status.success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
