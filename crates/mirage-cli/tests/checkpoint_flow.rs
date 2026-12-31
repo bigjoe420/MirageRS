@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -46,6 +46,28 @@ fn run_cli(args: &[&str]) -> Output {
         .args(args)
         .output()
         .expect("spawn mirage-cli")
+}
+
+fn run_cli_owned(args: Vec<String>) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mirage-cli"))
+        .args(args)
+        .output()
+        .expect("spawn mirage-cli")
+}
+
+fn epoch2_rotation_args(root_dir: &Path, pubs_dir: &Path, out: &Path) -> Vec<String> {
+    vec![
+        "checkpoint-cert-issue".to_string(),
+        "--root-sk".to_string(),
+        root_dir.join("root-secret.hex").display().to_string(),
+        "--online-pubs".to_string(),
+        pubs_dir.join("online-pubs.json").display().to_string(),
+        "--out".to_string(),
+        out.display().to_string(),
+        "--epoch".to_string(),
+        "2".to_string(),
+        "--rotate".to_string(),
+    ]
 }
 
 fn hex_decode(input: &str) -> Vec<u8> {
@@ -154,6 +176,108 @@ fn cert_issue_requires_explicit_epoch_and_rotate() {
     )
     .expect("state JSON");
     assert_eq!(state["records"].as_array().expect("records").len(), 2);
+}
+
+#[test]
+fn concurrent_issuers_allocate_only_one_epoch_binding() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let first_keys = dir.path("first-keys");
+    let second_keys = dir.path("second-keys");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &first_keys),
+        ("checkpoint-online-keygen", &second_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let first_out = dir.path("first.json");
+    let second_out = dir.path("second.json");
+    let first_args = epoch2_rotation_args(&root_dir, &first_keys, &first_out);
+    let second_args = epoch2_rotation_args(&root_dir, &second_keys, &second_out);
+    let first = std::thread::spawn(move || run_cli_owned(first_args));
+    let second = std::thread::spawn(move || run_cli_owned(second_args));
+    let results = [
+        first.join().expect("first issuer"),
+        second.join().expect("second issuer"),
+    ];
+
+    assert_eq!(results.iter().filter(|out| out.status.success()).count(), 1);
+    assert_eq!(
+        results.iter().filter(|out| !out.status.success()).count(),
+        1
+    );
+    assert_eq!(
+        usize::from(first_out.is_file()) + usize::from(second_out.is_file()),
+        1
+    );
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root_dir.join("root-issuer-state.json")).expect("state"),
+    )
+    .expect("state JSON");
+    let epoch2_records: Vec<_> = state["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .filter(|record| record["epoch"] == 2)
+        .collect();
+    assert_eq!(epoch2_records.len(), 1);
+}
+
+#[test]
+fn crash_recovery_rejects_rebinding_the_recovered_epoch() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let original_keys = dir.path("original-keys");
+    let attacker_keys = dir.path("attacker-keys");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &original_keys),
+        ("checkpoint-online-keygen", &attacker_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let first_out = dir.path("first.json");
+    let first = run_cli_owned(epoch2_rotation_args(&root_dir, &original_keys, &first_out));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let state_path = root_dir.join("root-issuer-state.json");
+    std::fs::rename(&state_path, root_dir.join("root-issuer-state.tmp"))
+        .expect("simulate crash before activating new state");
+
+    let retry_out = dir.path("retry.json");
+    let retry = run_cli_owned(epoch2_rotation_args(&root_dir, &attacker_keys, &retry_out));
+    assert!(!retry.status.success());
+    assert!(!retry_out.exists());
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state_path).expect("recovered state"))
+            .expect("state JSON");
+    let epoch2_records: Vec<_> = state["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .filter(|record| record["epoch"] == 2)
+        .collect();
+    assert_eq!(epoch2_records.len(), 1);
+    let pubs: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(original_keys.join("online-pubs.json")).expect("public keys"),
+    )
+    .expect("public JSON");
+    assert_eq!(epoch2_records[0]["ed25519_pub"], pubs["ed25519_pub"]);
+    assert_eq!(epoch2_records[0]["ml_dsa_65_pub"], pubs["ml_dsa_65_pub"]);
 }
 
 #[test]
