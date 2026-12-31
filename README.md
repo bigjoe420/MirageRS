@@ -131,22 +131,66 @@ controls also determine who can read witnessed checkpoint metadata.
 # Re-issue from public keys only (no online private keys on the offline host):
 ./target/debug/mirage-cli checkpoint-cert-issue --root-sk /secure/keys/root-secret.hex \
   --online-pubs /secure/keys/online-pubs.json --out /secure/keys/next-cert.json --epoch 1 --days 365
-# Import a verified legacy epoch-1 cert and explicitly select its renewable binding:
+# Import a verified legacy epoch-1 cert and explicitly select its renewable binding.
+# When issuer state is missing, an explicit operator floor is required:
 ./target/debug/mirage-cli checkpoint-cert-import --root-sk /secure/keys/root-secret.hex \
-  --cert /secure/keys/legacy-cert.json --active
+  --cert /secure/keys/legacy-cert.json --active --min-epoch 1
+# Recover verified certificate evidence without selecting an active legacy binding:
+./target/debug/mirage-cli checkpoint-cert-recover --root-sk /secure/keys/root-secret.hex \
+  --cert /secure/keys/latest-cert.json --min-epoch 2
 # Audit a DB copy against envelopes pulled directly from the witness (or --export FILE):
 ./target/debug/mirage-cli verify-witness --db /evidence/decoy.db \
   --root-pub "$(cat /secure/keys/root-pub.hex)" --witness-url http://127.0.0.1:9787
 ```
 
-Initial keygen writes `root-issuer-state.json` beside the offline root. Certificate
-issuance requires an explicit `--epoch`; renewal keeps the existing key pair and
-epoch, while new keys require `--rotate` and a strictly higher epoch. Issuer
-state is committed before the certificate output, so a failed output write may
-burn an epoch but never reuses it for another key binding. These issuance
-primitives do not complete live rotation enforcement: do not perform a
-production rotation until witness, server, audit, and runbook phases have all
-shipped.
+Initial keygen writes `root-issuer-state.json` beside the offline root. Back up
+the offline root and issuer state together. Certificate issuance requires an
+explicit `--epoch`; renewal keeps the existing key pair and epoch, while new keys
+require `--rotate` and a strictly higher epoch. Only the highest recorded epoch
+may be renewed, and every issuance must meet the persisted `minimum_epoch` floor.
+
+Issuer state is committed and its parent directory is synced before certificate
+output begins. Certificate files use create-new behavior and are never
+overwritten. An existing output is rejected before state advancement. If output
+fails after state commit, rerun with the same keys and epoch without `--rotate`
+to recover the certificate output. Do not describe the epoch as burned, and do
+not attempt the same epoch with different keys.
+
+The state directory uses a `.lock` directory for mutual exclusion. If a command
+reports a stale lock, inspect it and remove it manually only when no issuer is
+running. `.tmp` is temporary state pending activation or recovery,
+`.previous.json` is the previous committed state, and `.invalid.json` preserves
+a previously quarantined malformed state. Malformed temporary state is left in
+place and never triggers backup restoration. A lone `.previous.json` is never
+restored automatically: commands fail closed so a backup cannot silently roll
+back the high-water epoch or operator floor. Move the backup to an evidence
+directory, then use `checkpoint-cert-recover` with the latest known certificate
+and a safe `--min-epoch`. Parseable temporary state with an unsupported or
+inconsistent schema also fails closed without quarantine or promotion. Preserve
+all of these files as evidence during diagnosis. Deliberately separate state
+copies and hard-linked or symlinked state aliases are unsupported because they
+do not share one authoritative lock and history.
+
+Use `checkpoint-cert-recover --root-sk FILE --cert FILE [--issuer-state FILE]
+[--min-epoch N]` to import root-verified certificate evidence. Recover the
+latest known certificate first, then import older certificates as history.
+Recovery never selects or changes the active legacy epoch-1 binding. Recovered
+epoch-1 evidence requires separate explicit legacy `--active` selection before
+renewal, and active selection remains forbidden once a later epoch exists.
+Exact certificate retries are idempotent.
+
+Missing-state recovery and legacy import require an explicit `--min-epoch N`.
+For existing state, the option may raise the stored floor but never lower it.
+The floor constrains issuance, not historical evidence import. If the latest
+deployed certificate is unavailable, choose a floor strictly above every epoch
+that might have been issued from the lost state. A latest deployed certificate
+at epoch N is sufficient only when the operator knows nothing above N was
+issued, including certificates issued but never deployed. Tooling cannot infer
+unknown lost history or choose a safe floor automatically.
+
+These issuance primitives do not complete live rotation enforcement: do not
+perform a production rotation until witness, server, audit, and runbook phases
+have all shipped and the complete runbook has been validated.
 
 ## Current status
 

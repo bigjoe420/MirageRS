@@ -29,8 +29,10 @@ USAGE:
                                                  Generate online witness keys only, without an offline root or RootCert
     mirage-cli checkpoint-cert-issue --root-sk FILE --online-pubs FILE --out FILE --epoch N [--issuer-state FILE] [--rotate] [--days N] [--label TEXT]
                                                  Issue a RootCert from public keys only (online private keys never needed)
-    mirage-cli checkpoint-cert-import --root-sk FILE --cert FILE [--issuer-state FILE] [--active]
+    mirage-cli checkpoint-cert-import --root-sk FILE --cert FILE [--issuer-state FILE] [--active] [--min-epoch N]
                                                  Import and verify a legacy epoch-1 RootCert into issuer state
+    mirage-cli checkpoint-cert-recover --root-sk FILE --cert FILE [--issuer-state FILE] [--min-epoch N]
+                                                 Recover verified certificate history without selecting active legacy keys
     mirage-cli verify-witness --db FILE --root-pub HEX_OR_FILE (--witness-url URL | --export FILE)
                                                  Audit a database copy against externally witnessed checkpoints
     mirage-cli --help                              Show this text
@@ -131,6 +133,16 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("checkpoint-cert-recover") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            match run_cert_recover_cli(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mirage-cli checkpoint-cert-recover: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Some("verify-witness") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             match runtime.block_on(run_verify_witness_cli(&args)) {
@@ -161,6 +173,19 @@ fn parse_days(map: &std::collections::BTreeMap<String, String>) -> Result<u64, S
             .ok_or_else(|| "--days must be an integer between 1 and 3650".to_string()),
         None => Ok(365),
     }
+}
+
+fn parse_minimum_epoch(
+    map: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<u64>, String> {
+    map.get("--min-epoch")
+        .map(|raw| {
+            raw.parse::<u64>()
+                .ok()
+                .filter(|epoch| *epoch > 0 && *epoch <= i64::MAX as u64)
+                .ok_or_else(|| "--min-epoch must be an integer in 1..=i64::MAX".to_string())
+        })
+        .transpose()
 }
 
 fn run_keygen_cli(args: &[String]) -> Result<(), String> {
@@ -265,15 +290,42 @@ fn run_cert_import_cli(args: &[String]) -> Result<(), String> {
         .filter(|arg| arg.as_str() != "--active")
         .cloned()
         .collect();
-    let map = checkpoint::parse_flags(&filtered, &["--root-sk", "--cert", "--issuer-state"])?;
+    let map = checkpoint::parse_flags(
+        &filtered,
+        &["--root-sk", "--cert", "--issuer-state", "--min-epoch"],
+    )?;
     let root_sk = std::path::PathBuf::from(checkpoint::required_flag(&map, "--root-sk")?);
     let cert = std::path::PathBuf::from(checkpoint::required_flag(&map, "--cert")?);
     let issuer_state = map
         .get("--issuer-state")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| root_sk.with_file_name("root-issuer-state.json"));
-    checkpoint::run_cert_import(&root_sk, &cert, &issuer_state, active_count == 1)?;
+    let minimum_epoch = parse_minimum_epoch(&map)?;
+    checkpoint::run_cert_import(
+        &root_sk,
+        &cert,
+        &issuer_state,
+        active_count == 1,
+        minimum_epoch,
+    )?;
     println!("checkpoint-cert-import: imported verified legacy epoch-1 certificate");
+    Ok(())
+}
+
+fn run_cert_recover_cli(args: &[String]) -> Result<(), String> {
+    let map = checkpoint::parse_flags(
+        args,
+        &["--root-sk", "--cert", "--issuer-state", "--min-epoch"],
+    )?;
+    let root_sk = std::path::PathBuf::from(checkpoint::required_flag(&map, "--root-sk")?);
+    let cert = std::path::PathBuf::from(checkpoint::required_flag(&map, "--cert")?);
+    let issuer_state = map
+        .get("--issuer-state")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root_sk.with_file_name("root-issuer-state.json"));
+    let minimum_epoch = parse_minimum_epoch(&map)?;
+    checkpoint::run_cert_recover(&root_sk, &cert, &issuer_state, minimum_epoch)?;
+    println!("checkpoint-cert-recover: imported verified certificate history");
     Ok(())
 }
 

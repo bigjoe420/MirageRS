@@ -92,6 +92,619 @@ fn assert_contains_secrets(output: &Output, secrets: &[String]) {
     }
 }
 
+fn write_legacy_cert(root_dir: &Path, pubs_dir: &Path, out: &Path, label: &str) {
+    let root = OfflineRootKeypair::from_secret_bytes(hex_decode(
+        std::fs::read_to_string(root_dir.join("root-secret.hex"))
+            .expect("root secret")
+            .trim(),
+    ))
+    .expect("root key");
+    let pubs: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(pubs_dir.join("online-pubs.json")).expect("public keys"),
+    )
+    .expect("public JSON");
+    let online = OnlineVerifyingKeys::from_hex(
+        pubs["ed25519_pub"].as_str().expect("ed"),
+        pubs["ml_dsa_65_pub"].as_str().expect("ml"),
+    )
+    .expect("online verifying keys");
+    let cert = root
+        .issue_root_cert(&online, 1, 1_700_000_000, 1_950_000_000, label)
+        .expect("legacy cert");
+    std::fs::write(out, serde_json::to_vec_pretty(&cert).expect("cert JSON"))
+        .expect("write legacy cert");
+}
+
+fn run_legacy_import(root_dir: &Path, cert: &Path, active: bool) -> Output {
+    let mut args = vec![
+        "checkpoint-cert-import".to_string(),
+        "--root-sk".to_string(),
+        root_dir.join("root-secret.hex").display().to_string(),
+        "--cert".to_string(),
+        cert.display().to_string(),
+    ];
+    if active {
+        args.push("--active".to_string());
+    }
+    run_cli_owned(args)
+}
+
+fn run_recovery(root_dir: &Path, cert: &Path, minimum_epoch: Option<u64>) -> Output {
+    let mut args = vec![
+        "checkpoint-cert-recover".to_string(),
+        "--root-sk".to_string(),
+        root_dir.join("root-secret.hex").display().to_string(),
+        "--cert".to_string(),
+        cert.display().to_string(),
+    ];
+    if let Some(epoch) = minimum_epoch {
+        args.push("--min-epoch".to_string());
+        args.push(epoch.to_string());
+    }
+    run_cli_owned(args)
+}
+
+fn run_legacy_import_with_floor(
+    root_dir: &Path,
+    cert: &Path,
+    active: bool,
+    minimum_epoch: Option<u64>,
+) -> Output {
+    let mut args = vec![
+        "checkpoint-cert-import".to_string(),
+        "--root-sk".to_string(),
+        root_dir.join("root-secret.hex").display().to_string(),
+        "--cert".to_string(),
+        cert.display().to_string(),
+    ];
+    if active {
+        args.push("--active".to_string());
+    }
+    if let Some(epoch) = minimum_epoch {
+        args.push("--min-epoch".to_string());
+        args.push(epoch.to_string());
+    }
+    run_cli_owned(args)
+}
+
+fn issue_cert(root_dir: &Path, pubs_dir: &Path, out: &Path, epoch: u64, rotate: bool) -> Output {
+    let mut args = vec![
+        "checkpoint-cert-issue".to_string(),
+        "--root-sk".to_string(),
+        root_dir.join("root-secret.hex").display().to_string(),
+        "--online-pubs".to_string(),
+        pubs_dir.join("online-pubs.json").display().to_string(),
+        "--out".to_string(),
+        out.display().to_string(),
+        "--epoch".to_string(),
+        epoch.to_string(),
+    ];
+    if rotate {
+        args.push("--rotate".to_string());
+    }
+    run_cli_owned(args)
+}
+
+fn read_issuer_state(root_dir: &Path) -> serde_json::Value {
+    serde_json::from_str(
+        &std::fs::read_to_string(root_dir.join("root-issuer-state.json")).expect("issuer state"),
+    )
+    .expect("issuer state JSON")
+}
+
+fn preserve_issuer_state(dir: &Path, root_dir: &Path) {
+    std::fs::create_dir(dir).expect("evidence dir");
+    for name in [
+        "root-issuer-state.json",
+        "root-issuer-state.tmp",
+        "root-issuer-state.previous.json",
+        "root-issuer-state.invalid.json",
+    ] {
+        let source = root_dir.join(name);
+        if source.exists() {
+            std::fs::rename(&source, dir.join(name)).expect("preserve issuer state artifact");
+        }
+    }
+}
+
+#[test]
+fn recovery_import_restores_latest_then_older_history() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let second_keys = dir.path("second");
+    let third_keys = dir.path("third");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &second_keys),
+        ("checkpoint-online-keygen", &third_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(output.status.success());
+    }
+    let epoch1_cert = root_dir.join("root-cert.json");
+    let epoch2_cert = dir.path("epoch2.json");
+    assert!(issue_cert(&root_dir, &second_keys, &epoch2_cert, 2, true)
+        .status
+        .success());
+    preserve_issuer_state(&dir.path("evidence"), &root_dir);
+
+    assert!(run_recovery(&root_dir, &epoch2_cert, Some(2))
+        .status
+        .success());
+    assert!(run_recovery(&root_dir, &epoch1_cert, None).status.success());
+    let state = read_issuer_state(&root_dir);
+    assert_eq!(state["minimum_epoch"], 2);
+    assert_eq!(state["active_legacy_epoch1"], serde_json::Value::Null);
+    let records = state["records"].as_array().expect("records");
+    assert_eq!(records.len(), 2);
+    let epoch1 = records
+        .iter()
+        .find(|record| record["epoch"] == 1)
+        .expect("epoch 1");
+    assert_eq!(epoch1["legacy"], true);
+
+    let before_retry = std::fs::read_to_string(root_dir.join("root-issuer-state.json"))
+        .expect("state before exact retry");
+    assert!(run_recovery(&root_dir, &epoch1_cert, None).status.success());
+    let after_retry = read_issuer_state(&root_dir);
+    assert_eq!(after_retry["records"].as_array().expect("records").len(), 2);
+    assert_eq!(after_retry["active_legacy_epoch1"], serde_json::Value::Null);
+    assert_eq!(
+        std::fs::read_to_string(root_dir.join("root-issuer-state.json"))
+            .expect("state after exact retry"),
+        before_retry
+    );
+
+    assert!(issue_cert(
+        &root_dir,
+        &second_keys,
+        &dir.path("epoch2-renewal.json"),
+        2,
+        false
+    )
+    .status
+    .success());
+    assert!(
+        !issue_cert(&root_dir, &root_dir, &dir.path("retired.json"), 1, false)
+            .status
+            .success()
+    );
+    let before_conflict = std::fs::read(root_dir.join("root-issuer-state.json"))
+        .expect("state before same-epoch conflict");
+    assert!(!issue_cert(
+        &root_dir,
+        &third_keys,
+        &dir.path("same-epoch-rebind.json"),
+        2,
+        true
+    )
+    .status
+    .success());
+    assert_eq!(
+        std::fs::read(root_dir.join("root-issuer-state.json"))
+            .expect("state after same-epoch conflict"),
+        before_conflict
+    );
+}
+
+#[test]
+fn recovery_import_epoch1_requires_floor_and_never_selects_active() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let second_keys = dir.path("second");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &second_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(output.status.success());
+    }
+    let cert = root_dir.join("root-cert.json");
+    preserve_issuer_state(&dir.path("evidence"), &root_dir);
+    let missing_floor = run_recovery(&root_dir, &cert, None);
+    assert!(!missing_floor.status.success());
+    assert!(String::from_utf8_lossy(&missing_floor.stderr).contains("--min-epoch"));
+    assert!(!root_dir.join("root-issuer-state.json").exists());
+
+    assert!(run_recovery(&root_dir, &cert, Some(3)).status.success());
+    let state = read_issuer_state(&root_dir);
+    assert_eq!(state["minimum_epoch"], 3);
+    assert_eq!(state["records"][0]["legacy"], true);
+    assert_eq!(state["active_legacy_epoch1"], serde_json::Value::Null);
+    assert!(!issue_cert(
+        &root_dir,
+        &root_dir,
+        &dir.path("epoch1-renewal.json"),
+        1,
+        false
+    )
+    .status
+    .success());
+    assert!(
+        !issue_cert(&root_dir, &second_keys, &dir.path("epoch2.json"), 2, true)
+            .status
+            .success()
+    );
+    assert!(
+        issue_cert(&root_dir, &second_keys, &dir.path("epoch3.json"), 3, true)
+            .status
+            .success()
+    );
+
+    let rejected_active = run_cli(&[
+        "checkpoint-cert-recover",
+        "--root-sk",
+        root_dir.join("root-secret.hex").to_str().expect("root"),
+        "--cert",
+        cert.to_str().expect("cert"),
+        "--active",
+    ]);
+    assert!(!rejected_active.status.success());
+    assert!(String::from_utf8_lossy(&rejected_active.stderr).contains("unknown or unexpected"));
+}
+
+#[test]
+fn recovery_import_preserves_keygen_origin_and_raises_only_floor() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let other_keys = dir.path("other");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &other_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(output.status.success());
+    }
+    let initial_cert = root_dir.join("root-cert.json");
+    assert!(run_recovery(&root_dir, &initial_cert, None)
+        .status
+        .success());
+    let state = read_issuer_state(&root_dir);
+    assert_eq!(state["minimum_epoch"], 1);
+    assert_eq!(state["records"][0]["legacy"], false);
+    let renewal = dir.path("renewal.json");
+    assert!(issue_cert(&root_dir, &root_dir, &renewal, 1, false)
+        .status
+        .success());
+    assert!(run_recovery(&root_dir, &initial_cert, Some(2))
+        .status
+        .success());
+    assert_eq!(read_issuer_state(&root_dir)["minimum_epoch"], 2);
+
+    let before_lower = std::fs::read(root_dir.join("root-issuer-state.json"))
+        .expect("state before floor lowering");
+    let lowered = run_recovery(&root_dir, &initial_cert, Some(1));
+    assert!(!lowered.status.success());
+    assert!(String::from_utf8_lossy(&lowered.stderr).contains("cannot lower"));
+    assert_eq!(
+        std::fs::read(root_dir.join("root-issuer-state.json")).expect("state after floor lowering"),
+        before_lower
+    );
+
+    let other_cert = dir.path("legacy-other.json");
+    write_legacy_cert(&root_dir, &other_keys, &other_cert, "legacy-other");
+    let before_takeover = std::fs::read(root_dir.join("root-issuer-state.json"))
+        .expect("state before recovery takeover");
+    assert!(!run_recovery(&root_dir, &other_cert, None).status.success());
+    assert!(!run_legacy_import(&root_dir, &other_cert, true)
+        .status
+        .success());
+    assert_eq!(
+        std::fs::read(root_dir.join("root-issuer-state.json"))
+            .expect("state after recovery takeover"),
+        before_takeover
+    );
+}
+
+#[test]
+fn recovery_import_rejects_conflicts_and_invalid_evidence() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let second_keys = dir.path("second");
+    let third_keys = dir.path("third");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &second_keys),
+        ("checkpoint-online-keygen", &third_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(output.status.success());
+    }
+    let epoch2_cert = dir.path("epoch2.json");
+    assert!(issue_cert(&root_dir, &second_keys, &epoch2_cert, 2, true)
+        .status
+        .success());
+    let state_path = root_dir.join("root-issuer-state.json");
+
+    let second: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(second_keys.join("online-pubs.json")).expect("second pubs"),
+    )
+    .expect("second JSON");
+    let third: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(third_keys.join("online-pubs.json")).expect("third pubs"),
+    )
+    .expect("third JSON");
+    let root = OfflineRootKeypair::from_secret_bytes(hex_decode(
+        std::fs::read_to_string(root_dir.join("root-secret.hex"))
+            .expect("root secret")
+            .trim(),
+    ))
+    .expect("root key");
+    for (name, epoch, ed, ml) in [
+        (
+            "same-epoch-rebind",
+            2,
+            third["ed25519_pub"].clone(),
+            third["ml_dsa_65_pub"].clone(),
+        ),
+        (
+            "cross-epoch-component",
+            3,
+            second["ed25519_pub"].clone(),
+            third["ml_dsa_65_pub"].clone(),
+        ),
+    ] {
+        let online =
+            OnlineVerifyingKeys::from_hex(ed.as_str().expect("ed"), ml.as_str().expect("ml"))
+                .expect("conflict keys");
+        let cert = root
+            .issue_root_cert(&online, epoch, 1_700_000_000, 1_950_000_000, name)
+            .expect("conflict cert");
+        let path = dir.path(&format!("{name}.json"));
+        std::fs::write(&path, serde_json::to_vec_pretty(&cert).expect("cert JSON"))
+            .expect("write conflict cert");
+        let before = std::fs::read(&state_path).expect("state before conflict");
+        assert!(!run_recovery(&root_dir, &path, None).status.success());
+        assert_eq!(
+            std::fs::read(&state_path).expect("state after conflict"),
+            before
+        );
+    }
+
+    let malformed = dir.path("malformed.json");
+    std::fs::write(&malformed, b"not a certificate").expect("malformed evidence");
+    let before = std::fs::read(&state_path).expect("state before malformed");
+    assert!(!run_recovery(&root_dir, &malformed, None).status.success());
+    assert_eq!(
+        std::fs::read(&state_path).expect("state after malformed"),
+        before
+    );
+
+    let other_root = dir.path("other-root");
+    assert!(run_cli(&[
+        "checkpoint-keygen",
+        "--out-dir",
+        other_root.to_str().expect("other root"),
+    ])
+    .status
+    .success());
+    assert!(!run_recovery(&other_root, &epoch2_cert, Some(2))
+        .status
+        .success());
+
+    let mut duplicated = read_issuer_state(&root_dir);
+    let first_record = duplicated["records"][0].clone();
+    duplicated["records"]
+        .as_array_mut()
+        .expect("records")
+        .push(first_record);
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&duplicated).expect("duplicate state JSON"),
+    )
+    .expect("write duplicate history");
+    assert!(
+        run_recovery(&root_dir, &root_dir.join("root-cert.json"), None)
+            .status
+            .success()
+    );
+    assert_eq!(
+        read_issuer_state(&root_dir)["records"]
+            .as_array()
+            .expect("records")
+            .len(),
+        3
+    );
+
+    let root_sk = root_dir.join("root-secret.hex");
+    let cert = root_dir.join("root-cert.json");
+    for extra in [["--min-epoch", "0"], ["--unknown", "value"]] {
+        let rejected = run_cli(&[
+            "checkpoint-cert-recover",
+            "--root-sk",
+            root_sk.to_str().expect("root"),
+            "--cert",
+            cert.to_str().expect("cert"),
+            extra[0],
+            extra[1],
+        ]);
+        assert!(!rejected.status.success());
+    }
+}
+
+#[test]
+fn legacy_import_missing_state_requires_explicit_floor() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    assert!(run_cli(&[
+        "checkpoint-keygen",
+        "--out-dir",
+        root_dir.to_str().expect("root path"),
+    ])
+    .status
+    .success());
+    let cert = root_dir.join("root-cert.json");
+    preserve_issuer_state(&dir.path("evidence"), &root_dir);
+    let missing_floor = run_legacy_import_with_floor(&root_dir, &cert, true, None);
+    assert!(!missing_floor.status.success());
+    assert!(String::from_utf8_lossy(&missing_floor.stderr).contains("--min-epoch"));
+    assert!(!root_dir.join("root-issuer-state.json").exists());
+    assert!(
+        run_legacy_import_with_floor(&root_dir, &cert, true, Some(3))
+            .status
+            .success()
+    );
+    let state = read_issuer_state(&root_dir);
+    assert_eq!(state["minimum_epoch"], 3);
+    assert!(!issue_cert(
+        &root_dir,
+        &root_dir,
+        &dir.path("forbidden-renewal.json"),
+        1,
+        false
+    )
+    .status
+    .success());
+}
+
+fn directory_snapshot(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .expect("read snapshot dir")
+        .map(|entry| {
+            let entry = entry.expect("snapshot entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let file_type = entry.file_type().expect("snapshot file type");
+            let contents = if file_type.is_dir() {
+                b"<directory>".to_vec()
+            } else {
+                std::fs::read(entry.path()).expect("snapshot file bytes")
+            };
+            (name, contents)
+        })
+        .collect()
+}
+
+#[test]
+fn output_collision_rotation_preserves_state() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let second_keys = dir.path("second");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &second_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(output.status.success());
+    }
+    let state_path = root_dir.join("root-issuer-state.json");
+    let before = std::fs::read(&state_path).expect("state before collision");
+    let out = dir.path("existing-cert.json");
+    std::fs::write(&out, b"existing certificate").expect("existing output");
+    let output = issue_cert(&root_dir, &second_keys, &out, 2, true);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("refusing to overwrite"));
+    assert_eq!(
+        std::fs::read(&state_path).expect("state after collision"),
+        before
+    );
+    assert_eq!(
+        std::fs::read(&out).expect("existing output"),
+        b"existing certificate"
+    );
+}
+
+#[test]
+fn output_failure_after_commit_explains_same_binding_retry() {
+    for rotate in [false, true] {
+        let dir = TempDir::new();
+        let root_dir = dir.path("root");
+        let second_keys = dir.path("second");
+        for (command, out_dir) in [
+            ("checkpoint-keygen", &root_dir),
+            ("checkpoint-online-keygen", &second_keys),
+        ] {
+            let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+            assert!(output.status.success());
+        }
+        let epoch = if rotate { 2 } else { 1 };
+        let pubs = if rotate { &second_keys } else { &root_dir };
+        let out = dir.path("missing-parent").join("cert.json");
+        let output = issue_cert(&root_dir, pubs, &out, epoch, rotate);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("rerunning the same keys and epoch without --rotate"),
+            "{stderr}"
+        );
+        assert!(!out.exists());
+        let state = read_issuer_state(&root_dir);
+        assert!(state["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .any(|record| record["epoch"] == epoch));
+    }
+}
+
+#[test]
+fn keygen_refuses_existing_issuer_artifacts() {
+    for artifact in [
+        "root-issuer-state.json",
+        "root-issuer-state.tmp",
+        "root-issuer-state.previous.json",
+        "root-issuer-state.invalid.json",
+        "root-issuer-state.lock",
+    ] {
+        let dir = TempDir::new();
+        let state = serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "root_key_id": "root",
+            "minimum_epoch": 1,
+            "active_legacy_epoch1": null,
+            "records": [
+                {
+                    "epoch": 1,
+                    "ed25519_pub": "a",
+                    "ml_dsa_65_pub": "a",
+                    "not_before_unix": 0,
+                    "not_after_unix": 100,
+                    "cert_digest": "cert-1",
+                    "legacy": false
+                },
+                {
+                    "epoch": 2,
+                    "ed25519_pub": "b",
+                    "ml_dsa_65_pub": "b",
+                    "not_before_unix": 101,
+                    "not_after_unix": 200,
+                    "cert_digest": "cert-2",
+                    "legacy": false
+                }
+            ]
+        }))
+        .expect("state JSON");
+        if artifact.ends_with(".lock") {
+            std::fs::create_dir(dir.path(artifact)).expect("existing lock");
+        } else {
+            std::fs::write(dir.path(artifact), state).expect("existing state artifact");
+        }
+        let before = directory_snapshot(&dir.0);
+        let output = run_cli(&[
+            "checkpoint-keygen",
+            "--out-dir",
+            dir.0.to_str().expect("output path"),
+        ]);
+        assert!(
+            !output.status.success(),
+            "keygen accepted existing {artifact}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if artifact.ends_with(".lock") {
+            assert!(stderr.contains("issuer state is locked"), "{stderr}");
+        } else {
+            assert!(
+                stderr.contains("issuer state already exists"),
+                "{artifact}: {stderr}"
+            );
+        }
+        assert_eq!(
+            directory_snapshot(&dir.0),
+            before,
+            "keygen modified directory containing {artifact}"
+        );
+    }
+}
+
 #[test]
 fn online_only_keygen_writes_no_root_material() {
     let dir = TempDir::new();
@@ -176,6 +789,97 @@ fn cert_issue_requires_explicit_epoch_and_rotate() {
     )
     .expect("state JSON");
     assert_eq!(state["records"].as_array().expect("records").len(), 2);
+}
+
+#[test]
+fn retired_epoch_cannot_be_renewed() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let rotated_dir = dir.path("rotated");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &rotated_dir),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let rotated = run_cli_owned(epoch2_rotation_args(
+        &root_dir,
+        &rotated_dir,
+        &dir.path("epoch2.json"),
+    ));
+    assert!(
+        rotated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+
+    let state_path = root_dir.join("root-issuer-state.json");
+    let state_before = std::fs::read(&state_path).expect("state before retired renewal");
+    let retired_out = dir.path("retired-renewal.json");
+    let retired = run_cli(&[
+        "checkpoint-cert-issue",
+        "--root-sk",
+        root_dir.join("root-secret.hex").to_str().expect("root sk"),
+        "--online-pubs",
+        root_dir
+            .join("online-pubs.json")
+            .to_str()
+            .expect("old pubs"),
+        "--out",
+        retired_out.to_str().expect("retired out"),
+        "--epoch",
+        "1",
+    ]);
+    assert!(!retired.status.success());
+    assert!(String::from_utf8_lossy(&retired.stderr).contains("highest recorded epoch"));
+    assert!(!retired_out.exists());
+    assert_eq!(
+        std::fs::read(&state_path).expect("state after retired renewal"),
+        state_before
+    );
+}
+
+#[test]
+fn issuer_floor_rejects_rotation_below_minimum() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let rotated_dir = dir.path("rotated");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &rotated_dir),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let state_path = root_dir.join("root-issuer-state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state JSON"))
+            .expect("state value");
+    state["minimum_epoch"] = json!(3);
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&state).expect("state bytes"),
+    )
+    .expect("write state floor");
+    let state_before = std::fs::read(&state_path).expect("state before floor rotation");
+    let out = dir.path("below-floor.json");
+    let output = run_cli_owned(epoch2_rotation_args(&root_dir, &rotated_dir, &out));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("operator floor 3"));
+    assert!(!out.exists());
+    assert_eq!(
+        std::fs::read(&state_path).expect("state after floor rotation"),
+        state_before
+    );
 }
 
 #[test]
@@ -281,6 +985,305 @@ fn crash_recovery_rejects_rebinding_the_recovered_epoch() {
 }
 
 #[test]
+fn legacy_import_rejects_rebinding_and_keygen_takeover() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let second_keys = dir.path("second");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &second_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(output.status.success());
+    }
+    let legacy_cert = dir.path("legacy-second.json");
+    write_legacy_cert(&root_dir, &second_keys, &legacy_cert, "legacy-second");
+
+    let state_path = root_dir.join("root-issuer-state.json");
+    let initial_state = std::fs::read(&state_path).expect("initial state");
+    let takeover = run_legacy_import(&root_dir, &legacy_cert, true);
+    assert!(!takeover.status.success());
+    assert_eq!(std::fs::read(&state_path).expect("state"), initial_state);
+
+    let renewal_out = dir.path("keygen-renewal.json");
+    let renewal = run_cli(&[
+        "checkpoint-cert-issue",
+        "--root-sk",
+        root_dir.join("root-secret.hex").to_str().expect("root sk"),
+        "--online-pubs",
+        root_dir
+            .join("online-pubs.json")
+            .to_str()
+            .expect("root pubs"),
+        "--out",
+        renewal_out.to_str().expect("renewal out"),
+        "--epoch",
+        "1",
+    ]);
+    assert!(renewal.status.success());
+    let same_key_import = run_legacy_import(&root_dir, &renewal_out, true);
+    assert!(same_key_import.status.success());
+    let takeover_after_same_key = run_legacy_import(&root_dir, &legacy_cert, true);
+    assert!(!takeover_after_same_key.status.success());
+
+    let rotated = run_cli_owned(epoch2_rotation_args(
+        &root_dir,
+        &second_keys,
+        &dir.path("epoch2.json"),
+    ));
+    assert!(rotated.status.success());
+    let state_before = std::fs::read(&state_path).expect("state before rebinding");
+    let rebinding = run_legacy_import(&root_dir, &legacy_cert, true);
+    assert!(!rebinding.status.success());
+    assert!(!dir.path("forbidden-legacy-cert.json").exists());
+    assert_eq!(std::fs::read(&state_path).expect("state"), state_before);
+}
+
+#[test]
+fn legacy_import_rejects_component_collisions() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let second_keys = dir.path("second");
+    let third_keys = dir.path("third");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &second_keys),
+        ("checkpoint-online-keygen", &third_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(output.status.success());
+    }
+    let rotated = run_cli_owned(epoch2_rotation_args(
+        &root_dir,
+        &second_keys,
+        &dir.path("epoch2.json"),
+    ));
+    assert!(rotated.status.success());
+    let second: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(second_keys.join("online-pubs.json")).expect("second pubs"),
+    )
+    .expect("second JSON");
+    let third: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(third_keys.join("online-pubs.json")).expect("third pubs"),
+    )
+    .expect("third JSON");
+    let root = OfflineRootKeypair::from_secret_bytes(hex_decode(
+        std::fs::read_to_string(root_dir.join("root-secret.hex"))
+            .expect("root secret")
+            .trim(),
+    ))
+    .expect("root key");
+    for (name, ed, ml) in [
+        (
+            "reused-ed",
+            second["ed25519_pub"].clone(),
+            third["ml_dsa_65_pub"].clone(),
+        ),
+        (
+            "reused-ml",
+            third["ed25519_pub"].clone(),
+            second["ml_dsa_65_pub"].clone(),
+        ),
+    ] {
+        let online =
+            OnlineVerifyingKeys::from_hex(ed.as_str().expect("ed"), ml.as_str().expect("ml"))
+                .expect("collision keys");
+        let cert = root
+            .issue_root_cert(&online, 1, 1_700_000_000, 1_950_000_000, name)
+            .expect("collision cert");
+        let path = dir.path(&format!("{name}.json"));
+        std::fs::write(&path, serde_json::to_vec_pretty(&cert).expect("cert JSON"))
+            .expect("write collision cert");
+        let state_path = root_dir.join("root-issuer-state.json");
+        let before = std::fs::read(&state_path).expect("state before collision");
+        let output = run_legacy_import(&root_dir, &path, true);
+        assert!(!output.status.success(), "{name} imported");
+        assert_eq!(std::fs::read(&state_path).expect("state"), before);
+    }
+}
+
+#[test]
+fn legacy_exact_retry_cannot_change_active_after_rotation() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let second_keys = dir.path("second");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &second_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(output.status.success());
+    }
+    let initial_cert = root_dir.join("root-cert.json");
+    let imported = run_legacy_import(&root_dir, &initial_cert, true);
+    assert!(imported.status.success());
+    let rotated = run_cli_owned(epoch2_rotation_args(
+        &root_dir,
+        &second_keys,
+        &dir.path("epoch2.json"),
+    ));
+    assert!(rotated.status.success());
+    let state_path = root_dir.join("root-issuer-state.json");
+    let before = std::fs::read(&state_path).expect("state before exact retry");
+    let retry = run_legacy_import(&root_dir, &initial_cert, true);
+    assert!(!retry.status.success());
+    assert_eq!(std::fs::read(&state_path).expect("state"), before);
+}
+
+#[test]
+fn legacy_import_allows_history_after_new_tool_renewal() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let other_keys = dir.path("other");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &other_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(output.status.success());
+    }
+    let state_path = root_dir.join("root-issuer-state.json");
+    let evidence = dir.path("evidence");
+    std::fs::create_dir(&evidence).expect("evidence dir");
+    std::fs::rename(&state_path, evidence.join("root-issuer-state.json"))
+        .expect("preserve initial state");
+    let initial_cert = root_dir.join("root-cert.json");
+    assert!(
+        run_legacy_import_with_floor(&root_dir, &initial_cert, true, Some(1))
+            .status
+            .success()
+    );
+    let renewal = run_cli(&[
+        "checkpoint-cert-issue",
+        "--root-sk",
+        root_dir.join("root-secret.hex").to_str().expect("root sk"),
+        "--online-pubs",
+        root_dir
+            .join("online-pubs.json")
+            .to_str()
+            .expect("root pubs"),
+        "--out",
+        dir.path("renewal.json").to_str().expect("renewal out"),
+        "--epoch",
+        "1",
+    ]);
+    assert!(renewal.status.success());
+    let other_cert = dir.path("legacy-other.json");
+    write_legacy_cert(&root_dir, &other_keys, &other_cert, "legacy-other");
+    let imported = run_legacy_import(&root_dir, &other_cert, false);
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+
+    let reloaded_renewal = issue_cert(
+        &root_dir,
+        &root_dir,
+        &dir.path("second-renewal.json"),
+        1,
+        false,
+    );
+    assert!(
+        reloaded_renewal.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reloaded_renewal.stderr)
+    );
+    let state = read_issuer_state(&root_dir);
+    assert!(state["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .all(|record| record["legacy"] == true));
+}
+
+#[test]
+fn lone_previous_state_fails_closed_without_certificate_output() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let second_keys = dir.path("second");
+    let third_keys = dir.path("third");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &second_keys),
+        ("checkpoint-online-keygen", &third_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(output.status.success());
+    }
+    assert!(
+        issue_cert(&root_dir, &second_keys, &dir.path("epoch2.json"), 2, true)
+            .status
+            .success()
+    );
+
+    let state_path = root_dir.join("root-issuer-state.json");
+    let previous_path = root_dir.join("root-issuer-state.previous.json");
+    let evidence = dir.path("evidence");
+    std::fs::create_dir(&evidence).expect("evidence dir");
+    std::fs::rename(&state_path, evidence.join("root-issuer-state.json"))
+        .expect("preserve current state");
+    let current_before = std::fs::read(evidence.join("root-issuer-state.json"))
+        .expect("current state before rollback attempt");
+    let previous_before = std::fs::read(&previous_path).expect("previous state before");
+    let forbidden_out = dir.path("rollback-epoch2.json");
+
+    let rejected = issue_cert(&root_dir, &third_keys, &forbidden_out, 2, true);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("previous issuer state"));
+    assert!(!forbidden_out.exists());
+    assert!(!state_path.exists());
+    assert_eq!(
+        std::fs::read(&previous_path).expect("previous state after"),
+        previous_before
+    );
+    assert_eq!(
+        std::fs::read(evidence.join("root-issuer-state.json"))
+            .expect("current state after rollback attempt"),
+        current_before
+    );
+}
+
+#[test]
+fn recovery_exact_retry_succeeds_with_multiple_legacy_bindings() {
+    let dir = TempDir::new();
+    let root_dir = dir.path("root");
+    let other_keys = dir.path("other");
+    for (command, out_dir) in [
+        ("checkpoint-keygen", &root_dir),
+        ("checkpoint-online-keygen", &other_keys),
+    ] {
+        let output = run_cli(&[command, "--out-dir", out_dir.to_str().expect("temp path")]);
+        assert!(output.status.success());
+    }
+    let initial_cert = root_dir.join("root-cert.json");
+    preserve_issuer_state(&dir.path("evidence"), &root_dir);
+    assert!(
+        run_legacy_import_with_floor(&root_dir, &initial_cert, true, Some(1))
+            .status
+            .success()
+    );
+    let other_cert = dir.path("legacy-other.json");
+    write_legacy_cert(&root_dir, &other_keys, &other_cert, "legacy-other");
+    assert!(run_legacy_import(&root_dir, &other_cert, false)
+        .status
+        .success());
+
+    let state_path = root_dir.join("root-issuer-state.json");
+    let before = std::fs::read(&state_path).expect("state before exact recovery retry");
+    let retry = run_recovery(&root_dir, &initial_cert, None);
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&state_path).expect("state after retry"),
+        before
+    );
+}
+
+#[test]
 fn legacy_import_requires_an_explicit_active_binding() {
     let dir = TempDir::new();
     let root_dir = dir.path("root");
@@ -324,25 +1327,11 @@ fn legacy_import_requires_an_explicit_active_binding() {
         serde_json::to_vec_pretty(&other_cert).expect("cert JSON"),
     )
     .expect("write other cert");
-    let state = root_dir.join("root-issuer-state.json");
-    std::fs::remove_file(&state).expect("simulate legacy state absence");
+    preserve_issuer_state(&dir.path("legacy-evidence"), &root_dir);
     let initial_cert = root_dir.join("root-cert.json");
-    let refused = run_cli(&[
-        "checkpoint-cert-import",
-        "--root-sk",
-        root_sk.to_str().expect("root sk"),
-        "--cert",
-        initial_cert.to_str().expect("initial cert"),
-    ]);
+    let refused = run_legacy_import_with_floor(&root_dir, &initial_cert, false, Some(1));
     assert!(!refused.status.success());
-    let imported = run_cli(&[
-        "checkpoint-cert-import",
-        "--root-sk",
-        root_sk.to_str().expect("root sk"),
-        "--cert",
-        initial_cert.to_str().expect("initial cert"),
-        "--active",
-    ]);
+    let imported = run_legacy_import_with_floor(&root_dir, &initial_cert, true, Some(1));
     assert!(
         imported.status.success(),
         "{}",

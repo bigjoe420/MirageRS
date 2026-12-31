@@ -167,6 +167,8 @@ pub fn run_keygen(out_dir: &Path, days: u64, label: &str) -> Result<KeygenSummar
             out_dir.display()
         )
     })?;
+    let issuer_store = IssuerStateStore::new(out_dir.join("root-issuer-state.json"))?;
+    let _issuer_guard = issuer_store.acquire_initialization()?;
     let root =
         OfflineRootKeypair::generate().map_err(|e| format!("root key generation failed: {e}"))?;
     let online =
@@ -197,10 +199,11 @@ pub fn run_keygen(out_dir: &Path, days: u64, label: &str) -> Result<KeygenSummar
     let issuer_state = IssuerState {
         version: ISSUER_STATE_VERSION,
         root_key_id: root.root_key_id(),
+        minimum_epoch: 1,
         active_legacy_epoch1: None,
         records: vec![issuance_record(&cert, false)?],
     };
-    IssuerStateStore::new(out_dir.join("root-issuer-state.json")).commit(&issuer_state)?;
+    issuer_store.commit_locked(&issuer_state)?;
     let cert_path = out_dir.join("root-cert.json");
     let cert_text = serde_json::to_string_pretty(&cert)
         .map_err(|e| format!("could not encode root certificate: {e}"))?;
@@ -255,13 +258,19 @@ pub fn run_cert_issue(
         .ok_or_else(|| "online public key file lacks ml_dsa_65_pub".to_string())?;
     let online_vk = OnlineVerifyingKeys::from_hex(ed_pub, ml_pub)
         .map_err(|e| format!("invalid online public keys: {e}"))?;
-    let store = IssuerStateStore::new(issuer_state_path.to_path_buf());
+    let store = IssuerStateStore::new(issuer_state_path.to_path_buf())?;
     let _issuer_guard = store.acquire()?;
     let mut issuer_state = store.load()?.ok_or_else(|| {
         "issuer state is missing; use initial keygen or explicit legacy import first".to_string()
     })?;
     if issuer_state.root_key_id != root.root_key_id() {
         return Err("issuer state root_key_id does not match the offline root".to_string());
+    }
+    if fs::symlink_metadata(out_path).is_ok() {
+        return Err(format!(
+            "refusing to overwrite existing file {}",
+            out_path.display()
+        ));
     }
     let online_pair = (ed_pub.to_string(), ml_pub.to_string());
     issuer_state.validate_new_binding(epoch, rotate, &online_pair)?;
@@ -277,11 +286,19 @@ pub fn run_cert_issue(
         .map_err(|e| format!("root certificate issuance failed: {e}"))?;
     let cert_text = serde_json::to_string_pretty(&cert)
         .map_err(|e| format!("could not encode root certificate: {e}"))?;
-    issuer_state.records.push(issuance_record(&cert, false)?);
+    let legacy = epoch == 1 && issuer_state.records.iter().any(|record| record.legacy);
+    let record = issuance_record(&cert, legacy)?;
+    if !issuer_state
+        .records
+        .iter()
+        .any(|existing| existing.cert_digest == record.cert_digest)
+    {
+        issuer_state.records.push(record);
+    }
     store.commit_locked(&issuer_state)?;
     write_new_file(out_path, cert_text.as_bytes(), false).map_err(|e| {
         format!(
-            "issuer state was advanced but certificate output failed; this epoch may be burned: {e}"
+            "issuer state was advanced but certificate output failed; rerunning the same keys and epoch without --rotate recovers output: {e}"
         )
     })?;
     Ok(cert)
@@ -292,6 +309,7 @@ pub fn run_cert_import(
     cert_path: &Path,
     issuer_state_path: &Path,
     active: bool,
+    minimum_epoch: Option<u64>,
 ) -> Result<(), String> {
     let sk_hex = fs::read_to_string(root_sk_path)
         .map_err(|e| format!("could not read root secret key file: {e}"))?;
@@ -307,17 +325,32 @@ pub fn run_cert_import(
     if cert.cert.key_epoch != 1 {
         return Err("legacy import accepts only epoch-1 certificates".to_string());
     }
-    let record = issuance_record(&cert, true)?;
-    let store = IssuerStateStore::new(issuer_state_path.to_path_buf());
+    let mut record = issuance_record(&cert, true)?;
+    let store = IssuerStateStore::new(issuer_state_path.to_path_buf())?;
     let _issuer_guard = store.acquire()?;
-    let mut state = store.load()?.unwrap_or_else(|| IssuerState {
+    let loaded_state = store.load()?;
+    if loaded_state.is_none() && minimum_epoch.is_none() {
+        return Err("missing issuer state requires an explicit --min-epoch".to_string());
+    }
+    let mut state = loaded_state.unwrap_or_else(|| IssuerState {
         version: ISSUER_STATE_VERSION,
         root_key_id: root.root_key_id(),
+        minimum_epoch: minimum_epoch.unwrap_or(1),
         active_legacy_epoch1: None,
         records: Vec::new(),
     });
+    if let Some(floor) = minimum_epoch {
+        if floor < state.minimum_epoch {
+            return Err("operator floor cannot lower the stored minimum epoch".to_string());
+        }
+    }
     if state.root_key_id != root.root_key_id() {
         return Err("issuer state root_key_id does not match the offline root".to_string());
+    }
+    state.validate_legacy_import(&record, active)?;
+    let inherits_nonlegacy = state.inherits_nonlegacy_epoch1(&record);
+    if inherits_nonlegacy {
+        record.legacy = false;
     }
     if !state
         .records
@@ -326,14 +359,78 @@ pub fn run_cert_import(
     {
         state.records.push(record.clone());
     }
-    if active {
+    if active && record.legacy {
         state.active_legacy_epoch1 = Some(record.cert_digest);
     }
-    if state.active_legacy_epoch1.is_none() {
+    if !inherits_nonlegacy && state.active_legacy_epoch1.is_none() {
         return Err(
             "legacy import requires --active to select the sole renewable epoch-1 binding"
                 .to_string(),
         );
+    }
+    if let Some(floor) = minimum_epoch {
+        state.minimum_epoch = floor;
+    }
+    store.commit_locked(&state)
+}
+
+pub fn run_cert_recover(
+    root_sk_path: &Path,
+    cert_path: &Path,
+    issuer_state_path: &Path,
+    minimum_epoch: Option<u64>,
+) -> Result<(), String> {
+    let sk_hex = fs::read_to_string(root_sk_path)
+        .map_err(|e| format!("could not read root secret key file: {e}"))?;
+    let root =
+        OfflineRootKeypair::from_secret_bytes(decode_lower_hex("root secret key", sk_hex.trim())?)
+            .map_err(|e| format!("invalid root secret key: {e}"))?;
+    let cert_text = fs::read_to_string(cert_path)
+        .map_err(|e| format!("could not read root certificate: {e}"))?;
+    let cert: SignedRootCert = serde_json::from_str(&cert_text)
+        .map_err(|_| "root certificate is not valid SignedRootCert JSON".to_string())?;
+    verify_root_cert(&root.verifying_key_hex(), &cert, None)
+        .map_err(|e| format!("recovery certificate failed root verification: {e}"))?;
+    if cert.cert.root_key_id != root.root_key_id() {
+        return Err("recovery certificate root_key_id does not match the offline root".to_string());
+    }
+    let mut record = issuance_record(&cert, true)?;
+    let store = IssuerStateStore::new(issuer_state_path.to_path_buf())?;
+    let _issuer_guard = store.acquire()?;
+    let loaded_state = store.load()?;
+    if loaded_state.is_none() && minimum_epoch.is_none() {
+        return Err("missing issuer state requires an explicit --min-epoch".to_string());
+    }
+    let mut state = loaded_state.unwrap_or_else(|| IssuerState {
+        version: ISSUER_STATE_VERSION,
+        root_key_id: root.root_key_id(),
+        minimum_epoch: minimum_epoch.unwrap_or(1),
+        active_legacy_epoch1: None,
+        records: Vec::new(),
+    });
+    if state.root_key_id != root.root_key_id() {
+        return Err("issuer state root_key_id does not match the offline root".to_string());
+    }
+    if let Some(floor) = minimum_epoch {
+        if floor < state.minimum_epoch {
+            return Err("operator floor cannot lower the stored minimum epoch".to_string());
+        }
+    }
+    if record.epoch == 1 {
+        record.legacy = !state.inherits_nonlegacy_epoch1(&record);
+    } else {
+        record.legacy = false;
+    }
+    state.validate_recovery_import(&record)?;
+    if !state
+        .records
+        .iter()
+        .any(|existing| existing.cert_digest == record.cert_digest)
+    {
+        state.records.push(record);
+    }
+    if let Some(floor) = minimum_epoch {
+        state.minimum_epoch = floor;
     }
     store.commit_locked(&state)
 }
