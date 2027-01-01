@@ -2437,7 +2437,7 @@ mod tests {
             Session::new(persona, store, "reverify-seed", "reverify").expect("session");
         let call = |id: u64| {
             format!(
-                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"read_runbook","arguments":{{"name":"deploy"}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"read_runbook","arguments":{{"name":"deploy"}}}}}}"#
             )
         };
         let first = session.handle_line(&call(3)).await;
