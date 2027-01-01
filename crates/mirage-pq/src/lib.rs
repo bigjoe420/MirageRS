@@ -22,6 +22,8 @@ use slh_dsa::signature::{Signer as SlhSigner, Verifier as SlhVerifier};
 use std::fmt;
 use zeroize::Zeroize;
 
+pub mod epoch;
+
 pub const ROOT_CERT_VERSION: u32 = 1;
 pub const ROOT_CERT_DOMAIN: &[u8] = b"MirageRS-RootCert-v1\0";
 pub const SLH_DSA_PARAM: &str = "slh-dsa-sha2-128s";

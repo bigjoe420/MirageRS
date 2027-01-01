@@ -33,7 +33,7 @@ USAGE:
                                                  Import and verify a legacy epoch-1 RootCert into issuer state
     mirage-cli checkpoint-cert-recover --root-sk FILE --cert FILE [--issuer-state FILE] [--min-epoch N]
                                                  Recover verified certificate history without selecting active legacy keys
-    mirage-cli verify-witness --db FILE --root-pub HEX_OR_FILE (--witness-url URL | --export FILE)
+    mirage-cli verify-witness --db FILE --root-pub HEX_OR_FILE (--witness-url URL | --export FILE) [--min-epoch N]
                                                  Audit a database copy against externally witnessed checkpoints
     mirage-cli --help                              Show this text
 ";
@@ -330,7 +330,16 @@ fn run_cert_recover_cli(args: &[String]) -> Result<(), String> {
 }
 
 async fn run_verify_witness_cli(args: &[String]) -> Result<(), String> {
-    let map = checkpoint::parse_flags(args, &["--db", "--root-pub", "--witness-url", "--export"])?;
+    let map = checkpoint::parse_flags(
+        args,
+        &[
+            "--db",
+            "--root-pub",
+            "--witness-url",
+            "--export",
+            "--min-epoch",
+        ],
+    )?;
     let db = std::path::PathBuf::from(checkpoint::required_flag(&map, "--db")?);
     let root_pub = checkpoint::required_flag(&map, "--root-pub")?;
     let source = match (map.get("--witness-url"), map.get("--export")) {
@@ -338,14 +347,23 @@ async fn run_verify_witness_cli(args: &[String]) -> Result<(), String> {
         (None, Some(file)) => checkpoint::VerifySource::ExportFile(std::path::PathBuf::from(file)),
         _ => return Err("supply exactly one of --witness-url or --export".to_string()),
     };
-    let outcome = checkpoint::verify_witness(&db, root_pub, source).await?;
+    let min_epoch = match map.get("--min-epoch") {
+        None => 1,
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|epoch| mirage_pq::epoch::validate_epoch(*epoch).is_ok())
+            .ok_or_else(|| "--min-epoch must be an integer in 1..=i64::MAX".to_string())?,
+    };
+    let outcome = checkpoint::verify_witness(&db, root_pub, source, min_epoch).await?;
     println!(
-        "verify-witness: PASS store_id={} verified {} checkpoint(s), anchored rowid {}..={} through checkpoint_seq {}",
+        "verify-witness: PASS store_id={} verified {} checkpoint(s), anchored rowid {}..={} through checkpoint_seq {} final_checkpoint_digest={}",
         outcome.store_id,
         outcome.checkpoint_count,
         outcome.first_head_rowid,
         outcome.last_head_rowid,
-        outcome.last_checkpoint_seq
+        outcome.last_checkpoint_seq,
+        outcome.final_checkpoint_digest
     );
     Ok(())
 }

@@ -6,6 +6,7 @@
 //! leave an explicitly unwitnessed local tail (throttled stderr logs only).
 //! The push token is redacted from `Debug` and never logged.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use mirage_core::checkpoint::{
     CheckpointHead, ALG_SUITE_ED25519_ML_DSA_65, CHECKPOINT_VERSION,
 };
 use mirage_core::store::{CheckpointSnapshot, EventStore, StoreLimits};
+use mirage_pq::epoch::{validate_epoch, EpochTracker};
 use mirage_pq::SignedCheckpoint;
 use reqwest::{Client, Url};
 
@@ -33,6 +35,7 @@ pub struct CheckpointConfig {
     pub push_token: String,
     pub root_pub_hex: String,
     pub interval_secs: u64,
+    pub min_epoch: u64,
 }
 
 impl fmt::Debug for CheckpointConfig {
@@ -43,6 +46,7 @@ impl fmt::Debug for CheckpointConfig {
             .field("push_token", &"<redacted>")
             .field("root_pub_hex", &self.root_pub_hex)
             .field("interval_secs", &self.interval_secs)
+            .field("min_epoch", &self.min_epoch)
             .finish()
     }
 }
@@ -122,6 +126,7 @@ impl CheckpointConfig {
             read("MIRAGE_WITNESS_ALLOWED_URL")?.as_deref(),
             read("MIRAGE_WITNESS_PUSH_TOKEN")?.as_deref(),
             read("MIRAGE_WITNESS_ROOT_PUB")?.as_deref(),
+            read("MIRAGE_WITNESS_MIN_EPOCH")?.as_deref(),
         )
     }
 
@@ -131,6 +136,7 @@ impl CheckpointConfig {
         allowed_raw: Option<&str>,
         token_raw: Option<&str>,
         root_pub_raw: Option<&str>,
+        min_epoch_raw: Option<&str>,
     ) -> Result<Option<Self>, String> {
         let Some(interval_raw) = interval_raw.map(str::trim) else {
             return Ok(None);
@@ -169,6 +175,16 @@ impl CheckpointConfig {
         if !valid_lower_hex_32(&root_pub_hex) {
             return Err("MIRAGE_WITNESS_ROOT_PUB must be 64 lowercase hex characters".to_string());
         }
+        let min_epoch = match min_epoch_raw {
+            None => 1,
+            Some(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|epoch| validate_epoch(*epoch).is_ok())
+                .ok_or_else(|| {
+                    "MIRAGE_WITNESS_MIN_EPOCH must be an integer in 1..=i64::MAX".to_string()
+                })?,
+        };
         let mut head_url = push_url.clone();
         head_url.set_path("/v1/head");
         head_url.set_query(None);
@@ -179,6 +195,7 @@ impl CheckpointConfig {
             push_token: push_token.to_string(),
             root_pub_hex,
             interval_secs,
+            min_epoch,
         }))
     }
 
@@ -231,7 +248,8 @@ pub enum CheckpointStep {
 pub struct CheckpointWorker {
     config: CheckpointConfig,
     client: Client,
-    last_head: Option<CheckpointHead>,
+    last_heads: BTreeMap<String, CheckpointHead>,
+    epoch_tracker: EpochTracker,
     halted: bool,
     last_log_at: Option<Instant>,
     last_log_note: Option<String>,
@@ -243,7 +261,8 @@ impl CheckpointWorker {
         Ok(Self {
             config,
             client,
-            last_head: None,
+            last_heads: BTreeMap::new(),
+            epoch_tracker: EpochTracker::default(),
             halted: false,
             last_log_at: None,
             last_log_note: None,
@@ -295,7 +314,22 @@ impl CheckpointWorker {
                 return CheckpointStep::Unwitnessed { reason };
             }
         };
-        match (&self.last_head, &remote_head) {
+        let remote_head = match remote_head {
+            Some(envelope) => {
+                if let Err(error) = self.epoch_tracker.accept(
+                    &envelope.checkpoint.store_id,
+                    &envelope.root_cert,
+                    self.config.min_epoch,
+                ) {
+                    return self.halt(&format!(
+                        "witness head certificate epoch policy failed: {error}"
+                    ));
+                }
+                Some(envelope.checkpoint)
+            }
+            None => None,
+        };
+        match (self.last_heads.get(&snapshot.store_id), &remote_head) {
             (Some(_), None) => {
                 return self
                     .halt("witness ledger returned 404 after earlier checkpoints were witnessed");
@@ -309,10 +343,10 @@ impl CheckpointWorker {
             if remote.store_id != snapshot.store_id {
                 return self.halt("witness head store_id differs from local store_identity");
             }
-            self.last_head = Some(remote);
+            self.last_heads.insert(remote.store_id.clone(), remote);
         }
 
-        let (checkpoint_seq, prev_digest) = match &self.last_head {
+        let (checkpoint_seq, prev_digest) = match self.last_heads.get(&snapshot.store_id) {
             Some(prev) => {
                 if snapshot.head_rowid < prev.head_rowid {
                     return self.halt(&format!(
@@ -391,6 +425,27 @@ impl CheckpointWorker {
                 return CheckpointStep::Unwitnessed { reason };
             }
         };
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            let status = response.status();
+            if let Ok(bytes) = read_capped_body(response).await {
+                if serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("error")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .as_deref()
+                    == Some("stale_signer")
+                {
+                    return self.halt("witness rejected the active signer as stale");
+                }
+            }
+            let reason = format!("witness push returned HTTP {status}");
+            self.log_throttled(&reason);
+            return CheckpointStep::Unwitnessed { reason };
+        }
         if response.status() != reqwest::StatusCode::OK {
             let status = response.status();
             let reason = format!("witness push returned HTTP {status}");
@@ -414,14 +469,27 @@ impl CheckpointWorker {
         };
         if envelope.verify(&self.config.root_pub_hex).is_err()
             || envelope.checkpoint != candidate
-            || validate_checkpoint_transition(self.last_head.as_ref(), &envelope.checkpoint)
-                .is_err()
+            || validate_checkpoint_transition(
+                self.last_heads.get(&candidate.store_id),
+                &envelope.checkpoint,
+            )
+            .is_err()
         {
             let reason = "witness receipt failed signature or transition verification".to_string();
             self.log_throttled(&reason);
             return CheckpointStep::Unwitnessed { reason };
         }
-        self.last_head = Some(candidate.clone());
+        if let Err(error) = self.epoch_tracker.accept(
+            &envelope.checkpoint.store_id,
+            &envelope.root_cert,
+            self.config.min_epoch,
+        ) {
+            return self.halt(&format!(
+                "witness receipt certificate epoch policy failed: {error}"
+            ));
+        }
+        self.last_heads
+            .insert(candidate.store_id.clone(), candidate.clone());
         eprintln!(
             "mirage-server: checkpoint seq {} witnessed at head_rowid {}",
             checkpoint_seq, candidate.head_rowid
@@ -435,7 +503,7 @@ impl CheckpointWorker {
     async fn fetch_remote_head(
         &self,
         request: reqwest::RequestBuilder,
-    ) -> Result<Option<CheckpointHead>, String> {
+    ) -> Result<Option<SignedCheckpoint>, String> {
         let response = request
             .send()
             .await
@@ -453,7 +521,7 @@ impl CheckpointWorker {
         envelope
             .verify(&self.config.root_pub_hex)
             .map_err(|_| "witness head failed root or dual signature verification".to_string())?;
-        Ok(Some(envelope.checkpoint))
+        Ok(Some(envelope))
     }
 }
 
@@ -504,7 +572,14 @@ mod tests {
         url: Option<&str>,
         allowed: Option<&str>,
     ) -> Result<Option<CheckpointConfig>, String> {
-        CheckpointConfig::parse_config(interval, url, allowed, Some(TOKEN), Some(&"a".repeat(64)))
+        CheckpointConfig::parse_config(
+            interval,
+            url,
+            allowed,
+            Some(TOKEN),
+            Some(&"a".repeat(64)),
+            None,
+        )
     }
 
     #[test]
@@ -528,8 +603,63 @@ mod tests {
             .expect("valid interval")
             .expect("enabled");
             assert_eq!(cfg.head_url.as_str(), "http://127.0.0.1:9787/v1/head");
+            assert_eq!(cfg.min_epoch, 1);
             assert!(!format!("{cfg:?}").contains(TOKEN));
         }
+    }
+
+    #[test]
+    fn accepted_heads_are_isolated_by_store() {
+        let config = parse(
+            Some("30"),
+            Some("http://127.0.0.1:9787/v1/checkpoints"),
+            None,
+        )
+        .expect("valid")
+        .expect("enabled");
+        let mut worker = CheckpointWorker::new(config).expect("worker");
+        let head = CheckpointHead {
+            checkpoint_version: CHECKPOINT_VERSION,
+            alg_suite: ALG_SUITE_ED25519_ML_DSA_65.to_string(),
+            store_id: "a".repeat(32),
+            checkpoint_seq: 1,
+            head_rowid: 10,
+            chain_head: "b".repeat(64),
+            prev_checkpoint_digest: genesis_checkpoint_digest(&"a".repeat(32)),
+            interval_secs: 30,
+            created_at_unix: 1_800_000_000,
+        };
+        worker
+            .last_heads
+            .insert(head.store_id.clone(), head.clone());
+        assert_eq!(worker.last_heads.get(&head.store_id), Some(&head));
+        assert_eq!(worker.last_heads.get(&"c".repeat(32)), None);
+    }
+
+    #[test]
+    fn minimum_epoch_defaults_and_bounds_are_enforced() {
+        for bad in ["", "0", "-1", "abc", "9223372036854775808"] {
+            assert!(CheckpointConfig::parse_config(
+                Some("30"),
+                Some("http://127.0.0.1:9787/v1/checkpoints"),
+                None,
+                Some(TOKEN),
+                Some(&"a".repeat(64)),
+                Some(bad),
+            )
+            .is_err());
+        }
+        let config = CheckpointConfig::parse_config(
+            Some("30"),
+            Some("http://127.0.0.1:9787/v1/checkpoints"),
+            None,
+            Some(TOKEN),
+            Some(&"a".repeat(64)),
+            Some("2"),
+        )
+        .expect("valid config")
+        .expect("enabled");
+        assert_eq!(config.min_epoch, 2);
     }
 
     #[test]
@@ -580,6 +710,7 @@ mod tests {
                 None,
                 bad_token,
                 Some(&root),
+                None,
             )
             .expect_err("weak token must fail");
             if let Some(t) = bad_token {
@@ -592,6 +723,7 @@ mod tests {
             None,
             Some(TOKEN),
             Some("ABCD"),
+            None,
         )
         .is_err());
     }
