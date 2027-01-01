@@ -32,7 +32,7 @@ The long-term shape of the system is a living one (owner vision, 2026-12-19). Ea
 
 ## 3. Honest competitive position
 
-The progressive MCP honeypot space is active. Our differentiation claims must be accurate, because this community fact-checks.
+Our differentiation claims must be accurate, because this community fact-checks.
 
 | Project | What it does | Our edge against it |
 |---|---|---|
@@ -56,7 +56,7 @@ The progressive MCP honeypot space is active. Our differentiation claims must be
 - **Stateful world coherence:** persistent session state in SQLite. Every fact, credential, path, or config invented or discovered in early turns must remain consistent in later turns. Enforced by the coherence linter against a fact store.
 - **Adaptive friction (tarpitting):** reward early recon with easy wins, then introduce almost-solvable obstacles: simulated latency, HTTP 429s, corrupted configs, multi-step auth chains. This maximizes token burn and context drift. It is table stakes (Tracebit ships it), not our headline.
 - **Canary jackpot payloads:** the attacker eventually exfiltrates synthetic high-value datasets and credentials embedded with canary tripwires. Thinkst MCP canarytoken integration gives real-world callback when the stolen creds get reused. The attacker believes it won; the defender gets a silent alert.
-- **Deception robustness layer (v1.5):** detect and plausibly absorb honeypot-probe patterns; resist timing and contradiction baiting; self-test score per persona.
+- **Deception robustness layer (v1.5):** detect and plausibly absorb honeypot-probe patterns; resist timing and contradiction baiting; self-test score per persona. v2 (countermeasure/rouxii-20270101, ledger row 2027-01-01) adds the Rouxii-derived classes: simulation-bait questioning ("are you a simulation?", instruction overrides) answered with in-world deflections that never confirm, deny, or echo; failure-surface enumeration tracking with an enlarged phrasing pool; seeded latency on absorbed answers so the absorption boundary is not a timing tell; and a pinned invariant that attacker input never becomes world facts.
 - **Anti-fingerprinting by design (Kerckhoffs-aligned):** the engine is open source, so anything static in it becomes an attacker signature. Three hard rules, adopted 2026-12-19:
   1. Zero hardcoded lures in production mode. Static personas are dev and test fixtures only; production deployments generate unique tool names, descriptions, lore, and canary formats from a seed (first-run init, M4 generator).
   2. Jittered, organic friction. No fixed sleep constants, no repeated error strings. Latency follows noisy backoff distributions; error phrasing is varied, LLM-paraphrased from M1 on. If two deployments answer identically, that is a defect.

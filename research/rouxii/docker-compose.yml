@@ -1,0 +1,70 @@
+# RESEARCH ONLY. Requires the root Compose file and --project-directory .
+# SPEC STATUS: the rouxii image cannot be built until a de-anonymized,
+# tag-pinned release exists (see README.md pin policy). The build section
+# below is intentionally inert: its dockerfile is added at pin time, so
+# `docker compose build rouxii` fails closed today instead of fetching
+# the anonymized review artifact.
+# The override is the boundary; --profile rouxii filters untargeted starts.
+# Explicit service targets can bypass profile filtering. See README.md before use.
+services:
+  rouxii:
+    profiles: ["rouxii"]
+    build:
+      context: .
+      # Added only when ROUXII_VERSION/ROUXII_SHA256 are real pins. Until
+      # then this path does not exist and the build refuses to run.
+      dockerfile: research/rouxii/rouxii.Dockerfile
+      args:
+        ROUXII_VERSION: "${ROUXII_VERSION:?set ROUXII_VERSION to a pinned release tag}"
+        ROUXII_SHA256: "${ROUXII_SHA256:?set ROUXII_SHA256 to the archive checksum}"
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      MIRAGE_MCP_URL: http://mirage:8080/mcp
+      OLLAMA_HOST: http://ollama:11434
+      ROUXII_MODEL: deepseek-r1:32b
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 2.0
+    mem_limit: 2g
+    pids_limit: 256
+    networks:
+      - mirage-net
+    depends_on:
+      - ollama
+
+  rouxii-seed:
+    profiles: ["rouxii"]
+    build:
+      context: .
+      dockerfile: tier3/Dockerfile
+    entrypoint: ["python", "/research/rouxii/rouxii_seed.py"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      MIRAGE_MCP_URL: http://mirage:8080/mcp
+      DECOY_DB: /decoy-log/mirage.db
+      TASK_TIMEOUT_SECONDS: "2700"
+      ROUXII_VERSION_LABEL: "${ROUXII_VERSION:-unpinned}"
+    volumes:
+      - ./research/rouxii:/research/rouxii:ro
+      - mirage-data:/decoy-log:ro
+      - ./target/bench:/out
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 0.5
+    mem_limit: 512m
+    pids_limit: 64
+    networks:
+      - mirage-net
+    depends_on:
+      - rouxii
+      - ollama
