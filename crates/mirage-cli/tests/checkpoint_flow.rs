@@ -1801,3 +1801,298 @@ async fn cli_keygen_cert_audit_rewrite_rollback_and_hygiene() {
     }
     witness_task.abort();
 }
+
+mod audit_policy_regression {
+    use super::*;
+    use mirage_core::checkpoint::{
+        checkpoint_digest_hex, genesis_checkpoint_digest, CheckpointHead,
+        ALG_SUITE_ED25519_ML_DSA_65, CHECKPOINT_VERSION,
+    };
+    use mirage_core::store::CheckpointSnapshot;
+
+    fn checkpoint(
+        snapshot: &CheckpointSnapshot,
+        checkpoint_seq: u64,
+        previous: Option<&CheckpointHead>,
+    ) -> CheckpointHead {
+        CheckpointHead {
+            checkpoint_version: CHECKPOINT_VERSION,
+            alg_suite: ALG_SUITE_ED25519_ML_DSA_65.to_string(),
+            store_id: snapshot.store_id.clone(),
+            checkpoint_seq,
+            head_rowid: snapshot.head_rowid,
+            chain_head: snapshot.chain_head.clone(),
+            prev_checkpoint_digest: match previous {
+                Some(previous) => checkpoint_digest_hex(previous).expect("previous digest"),
+                None => genesis_checkpoint_digest(&snapshot.store_id),
+            },
+            interval_secs: 5,
+            created_at_unix: 1_800_000_000 + checkpoint_seq as i64,
+        }
+    }
+
+    fn certificate(
+        root: &OfflineRootKeypair,
+        online: &OnlineSigningKeys,
+        epoch: u64,
+        label: &str,
+    ) -> SignedRootCert {
+        root.issue_root_cert(
+            &online.verifying_keys(),
+            epoch,
+            1_700_000_000,
+            1_950_000_000,
+            label,
+        )
+        .expect("audit certificate")
+    }
+
+    fn run_export_audit(
+        dir: &TempDir,
+        name: &str,
+        db_path: &Path,
+        root_pub: &str,
+        envelopes: &[SignedCheckpoint],
+    ) -> Output {
+        let export = dir.path(&format!("{name}.json"));
+        std::fs::write(
+            &export,
+            serde_json::to_vec(envelopes).expect("audit export JSON"),
+        )
+        .expect("write audit export");
+        run_cli(&[
+            "verify-witness",
+            "--db",
+            db_path.to_str().expect("database path"),
+            "--root-pub",
+            root_pub,
+            "--export",
+            export.to_str().expect("export path"),
+            "--min-epoch",
+            "1",
+        ])
+    }
+
+    fn assert_failed_audit(
+        dir: &TempDir,
+        name: &str,
+        evidence_dir: &Path,
+        db_path: &Path,
+        root_pub: &str,
+        envelopes: &[SignedCheckpoint],
+        expected_error: &str,
+    ) {
+        let before = directory_snapshot(evidence_dir);
+        let output = run_export_audit(dir, name, db_path, root_pub, envelopes);
+        assert!(
+            !output.status.success(),
+            "{name} unexpectedly passed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected_error), "{name}: {stderr}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains("verify-witness: PASS"), "{name}: {stdout}");
+        assert!(
+            !stdout.contains("final_checkpoint_digest="),
+            "{name}: {stdout}"
+        );
+        assert_eq!(
+            directory_snapshot(evidence_dir),
+            before,
+            "{name} modified source evidence"
+        );
+    }
+
+    fn assert_successful_audit(
+        dir: &TempDir,
+        name: &str,
+        evidence_dir: &Path,
+        db_path: &Path,
+        root_pub: &str,
+        envelopes: &[SignedCheckpoint],
+    ) {
+        let before = directory_snapshot(evidence_dir);
+        let output = run_export_audit(dir, name, db_path, root_pub, envelopes);
+        assert!(
+            output.status.success(),
+            "{name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let expected_digest = checkpoint_digest_hex(
+            &envelopes
+                .last()
+                .expect("successful audit envelope")
+                .checkpoint,
+        )
+        .expect("expected final digest");
+        assert!(stdout.contains("verify-witness: PASS"), "{name}: {stdout}");
+        assert!(
+            stdout.contains(&format!("final_checkpoint_digest={expected_digest}")),
+            "{name}: {stdout}"
+        );
+        assert_eq!(
+            directory_snapshot(evidence_dir),
+            before,
+            "{name} modified source evidence"
+        );
+    }
+
+    #[test]
+    fn cli_audit_certificate_history_regression_matrix() {
+        let dir = TempDir::new();
+        let evidence_dir = dir.path("evidence");
+        std::fs::create_dir(&evidence_dir).expect("create audit evidence dir");
+        let db_path = evidence_dir.join("decoy.db");
+        let mut store = EventStore::open(&db_path).expect("open audit policy store");
+        for index in 0..2 {
+            store
+                .append(
+                    "audit-policy",
+                    EventKind::ToolCalled,
+                    json!({"tool": "read_runbook", "index": index}),
+                )
+                .expect("append first audit rows");
+        }
+        let first_snapshot = store.checkpoint_snapshot().expect("first audit snapshot");
+        for index in 2..4 {
+            store
+                .append(
+                    "audit-policy",
+                    EventKind::ToolCalled,
+                    json!({"tool": "read_runbook", "index": index}),
+                )
+                .expect("append second audit rows");
+        }
+        let second_snapshot = store.checkpoint_snapshot().expect("second audit snapshot");
+        drop(store);
+
+        let first_head = checkpoint(&first_snapshot, 1, None);
+        let second_head = checkpoint(&second_snapshot, 2, Some(&first_head));
+        let root = OfflineRootKeypair::generate().expect("audit policy root");
+        let root_pub = root.verifying_key_hex();
+        let first = OnlineSigningKeys::generate().expect("first audit keys");
+        let second = OnlineSigningKeys::generate().expect("second audit keys");
+        let first_seeds = first.export_seeds();
+        let second_seeds = second.export_seeds();
+        let reused_ed = OnlineSigningKeys::from_seeds(&first_seeds.0, &second_seeds.1)
+            .expect("audit reused Ed25519 component");
+        let reused_ml = OnlineSigningKeys::from_seeds(&second_seeds.0, &first_seeds.1)
+            .expect("audit reused ML-DSA component");
+        let first_epoch1 = certificate(&root, &first, 1, "audit-first-epoch1");
+        let first_epoch1_renewal = certificate(&root, &first, 1, "audit-first-renewal");
+        let second_epoch1 = certificate(&root, &second, 1, "audit-second-epoch1");
+        let second_epoch2 = certificate(&root, &second, 2, "audit-second-epoch2");
+        let reused_ed_epoch2 = certificate(&root, &reused_ed, 2, "audit-reused-ed");
+        let reused_ml_epoch2 = certificate(&root, &reused_ml, 2, "audit-reused-ml");
+
+        let signed = |keys: &OnlineSigningKeys, cert: &SignedRootCert, head: &CheckpointHead| {
+            keys.sign_checkpoint(head.clone(), cert.clone())
+                .expect("signed audit checkpoint")
+        };
+        let first_epoch2_envelope = signed(&second, &second_epoch2, &first_head);
+        let second_epoch1_envelope = signed(&first, &first_epoch1, &second_head);
+        assert_failed_audit(
+            &dir,
+            "epoch-regression",
+            &evidence_dir,
+            &db_path,
+            &root_pub,
+            &[first_epoch2_envelope, second_epoch1_envelope.clone()],
+            "epoch_regression",
+        );
+
+        let first_epoch1_envelope = signed(&first, &first_epoch1, &first_head);
+        let conflicting_second = signed(&second, &second_epoch1, &second_head);
+        assert_failed_audit(
+            &dir,
+            "same-epoch-conflict",
+            &evidence_dir,
+            &db_path,
+            &root_pub,
+            &[first_epoch1_envelope.clone(), conflicting_second],
+            "same_epoch_key_conflict",
+        );
+
+        let reused_ed_second = signed(&reused_ed, &reused_ed_epoch2, &second_head);
+        assert_failed_audit(
+            &dir,
+            "reused-ed25519",
+            &evidence_dir,
+            &db_path,
+            &root_pub,
+            &[first_epoch1_envelope.clone(), reused_ed_second],
+            "cross_epoch_key_reuse",
+        );
+
+        let reused_ml_second = signed(&reused_ml, &reused_ml_epoch2, &second_head);
+        assert_failed_audit(
+            &dir,
+            "reused-ml-dsa",
+            &evidence_dir,
+            &db_path,
+            &root_pub,
+            &[first_epoch1_envelope.clone(), reused_ml_second],
+            "cross_epoch_key_reuse",
+        );
+
+        let renewed_second = signed(&first, &first_epoch1_renewal, &second_head);
+        assert_successful_audit(
+            &dir,
+            "valid-renewal",
+            &evidence_dir,
+            &db_path,
+            &root_pub,
+            &[first_epoch1_envelope.clone(), renewed_second],
+        );
+
+        let rotated_second = signed(&second, &second_epoch2, &second_head);
+        assert_successful_audit(
+            &dir,
+            "valid-rotation",
+            &evidence_dir,
+            &db_path,
+            &root_pub,
+            &[first_epoch1_envelope.clone(), rotated_second],
+        );
+
+        let same_policy_second = signed(&first, &first_epoch1, &second_head);
+        assert_failed_audit(
+            &dir,
+            "reversed-order",
+            &evidence_dir,
+            &db_path,
+            &root_pub,
+            &[same_policy_second, first_epoch1_envelope.clone()],
+            "chain transition invalid",
+        );
+
+        let duplicate_export = dir.path("duplicate-floor.json");
+        std::fs::write(
+            &duplicate_export,
+            serde_json::to_vec(&vec![first_epoch1_envelope]).expect("duplicate export JSON"),
+        )
+        .expect("write duplicate export");
+        let before = directory_snapshot(&evidence_dir);
+        let duplicate = run_cli(&[
+            "verify-witness",
+            "--db",
+            db_path.to_str().expect("database path"),
+            "--root-pub",
+            &root_pub,
+            "--export",
+            duplicate_export.to_str().expect("export path"),
+            "--min-epoch",
+            "1",
+            "--min-epoch",
+            "1",
+        ]);
+        assert!(!duplicate.status.success());
+        assert!(
+            String::from_utf8_lossy(&duplicate.stderr).contains("duplicate argument '--min-epoch'")
+        );
+        assert!(!String::from_utf8_lossy(&duplicate.stdout).contains("verify-witness: PASS"));
+        assert_eq!(directory_snapshot(&evidence_dir), before);
+    }
+}

@@ -540,3 +540,573 @@ async fn worker_halts_on_stale_signer_response() {
     );
     task.await.expect("fake witness");
 }
+
+mod policy_regression {
+    use super::*;
+    use mirage_core::checkpoint::{
+        checkpoint_digest_hex, genesis_checkpoint_digest, CheckpointHead,
+        ALG_SUITE_ED25519_ML_DSA_65, CHECKPOINT_VERSION,
+    };
+    use mirage_core::store::CheckpointSnapshot;
+    use mirage_pq::OfflineRootKeypair;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct PolicyFixture {
+        root: OfflineRootKeypair,
+        first_seeds: ([u8; 32], [u8; 32]),
+        second_seeds: ([u8; 32], [u8; 32]),
+        first_epoch1: SignedRootCert,
+        first_epoch1_renewal: SignedRootCert,
+        second_epoch1: SignedRootCert,
+        second_epoch2: SignedRootCert,
+        reused_ed_epoch2: SignedRootCert,
+        reused_ml_epoch2: SignedRootCert,
+    }
+
+    impl PolicyFixture {
+        fn new() -> Self {
+            let root = OfflineRootKeypair::generate().expect("policy root");
+            let first = OnlineSigningKeys::generate().expect("first policy keys");
+            let second = OnlineSigningKeys::generate().expect("second policy keys");
+            let first_seeds = first.export_seeds();
+            let second_seeds = second.export_seeds();
+            let reused_ed = OnlineSigningKeys::from_seeds(&first_seeds.0, &second_seeds.1)
+                .expect("reused Ed25519 component");
+            let reused_ml = OnlineSigningKeys::from_seeds(&second_seeds.0, &first_seeds.1)
+                .expect("reused ML-DSA component");
+            let issue = |online: &OnlineSigningKeys, epoch: u64, label: &str| {
+                root.issue_root_cert(
+                    &online.verifying_keys(),
+                    epoch,
+                    1_700_000_000,
+                    1_950_000_000,
+                    label,
+                )
+                .expect("policy certificate")
+            };
+            let first_epoch1 = issue(&first, 1, "policy-first-epoch1");
+            let first_epoch1_renewal = issue(&first, 1, "policy-first-renewal");
+            let second_epoch1 = issue(&second, 1, "policy-second-epoch1");
+            let second_epoch2 = issue(&second, 2, "policy-second-epoch2");
+            let reused_ed_epoch2 = issue(&reused_ed, 2, "policy-reused-ed");
+            let reused_ml_epoch2 = issue(&reused_ml, 2, "policy-reused-ml");
+            Self {
+                root,
+                first_seeds,
+                second_seeds,
+                first_epoch1,
+                first_epoch1_renewal,
+                second_epoch1,
+                second_epoch2,
+                reused_ed_epoch2,
+                reused_ml_epoch2,
+            }
+        }
+
+        fn root_hex(&self) -> String {
+            self.root.verifying_key_hex()
+        }
+
+        fn first_keys(&self) -> OnlineSigningKeys {
+            OnlineSigningKeys::from_seeds(&self.first_seeds.0, &self.first_seeds.1)
+                .expect("first keys")
+        }
+
+        fn second_keys(&self) -> OnlineSigningKeys {
+            OnlineSigningKeys::from_seeds(&self.second_seeds.0, &self.second_seeds.1)
+                .expect("second keys")
+        }
+
+        fn reused_ed_keys(&self) -> OnlineSigningKeys {
+            OnlineSigningKeys::from_seeds(&self.first_seeds.0, &self.second_seeds.1)
+                .expect("reused Ed25519 keys")
+        }
+
+        fn reused_ml_keys(&self) -> OnlineSigningKeys {
+            OnlineSigningKeys::from_seeds(&self.second_seeds.0, &self.first_seeds.1)
+                .expect("reused ML-DSA keys")
+        }
+    }
+
+    fn policy_fixture() -> &'static PolicyFixture {
+        static CELL: OnceLock<PolicyFixture> = OnceLock::new();
+        CELL.get_or_init(PolicyFixture::new)
+    }
+
+    fn signed_head(
+        snapshot: &CheckpointSnapshot,
+        checkpoint_seq: u64,
+        previous: Option<&CheckpointHead>,
+        keys: &OnlineSigningKeys,
+        cert: SignedRootCert,
+    ) -> SignedCheckpoint {
+        let prev_checkpoint_digest = match previous {
+            Some(previous) => checkpoint_digest_hex(previous).expect("previous digest"),
+            None => genesis_checkpoint_digest(&snapshot.store_id),
+        };
+        keys.sign_checkpoint(
+            CheckpointHead {
+                checkpoint_version: CHECKPOINT_VERSION,
+                alg_suite: ALG_SUITE_ED25519_ML_DSA_65.to_string(),
+                store_id: snapshot.store_id.clone(),
+                checkpoint_seq,
+                head_rowid: snapshot.head_rowid,
+                chain_head: snapshot.chain_head.clone(),
+                prev_checkpoint_digest,
+                interval_secs: 5,
+                created_at_unix: 1_800_000_000,
+            },
+            cert,
+        )
+        .expect("signed remote head")
+    }
+
+    enum ScriptedResponse {
+        Raw(u16, String),
+        Envelope(SignedCheckpoint),
+        LastHead,
+        Receipt(OnlineSigningKeys, SignedRootCert),
+    }
+
+    struct ScriptedWitness {
+        base_url: String,
+        requests: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl ScriptedWitness {
+        fn request_count(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for ScriptedWitness {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn request_is_complete(request: &[u8]) -> bool {
+        let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+            return false;
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        request.len() >= header_end + 4 + content_length
+    }
+
+    fn request_body(request: &[u8]) -> &[u8] {
+        let header_end = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("request headers");
+        &request[header_end + 4..]
+    }
+
+    async fn start_scripted_witness(responses: Vec<ScriptedResponse>) -> ScriptedWitness {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted witness");
+        let addr = listener.local_addr().expect("scripted witness addr");
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let last_envelope = Arc::new(Mutex::new(None::<SignedCheckpoint>));
+        let task = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            let requests = Arc::clone(&requests);
+            let last_envelope = Arc::clone(&last_envelope);
+            async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let queue = Arc::clone(&queue);
+                    let requests = Arc::clone(&requests);
+                    let last_envelope = Arc::clone(&last_envelope);
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut buffer = [0u8; 4096];
+                        loop {
+                            let n = stream.read(&mut buffer).await.expect("read request");
+                            if n == 0 {
+                                break;
+                            }
+                            request.extend_from_slice(&buffer[..n]);
+                            if request_is_complete(&request) {
+                                break;
+                            }
+                        }
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        let scripted = queue.lock().expect("response queue").pop_front().unwrap_or(
+                            ScriptedResponse::Raw(
+                                500,
+                                "{\"error\":\"unexpected_request\"}".to_string(),
+                            ),
+                        );
+                        let (status, body) = match scripted {
+                            ScriptedResponse::Raw(status, body) => (status, body),
+                            ScriptedResponse::Envelope(envelope) => (
+                                200,
+                                serde_json::to_string(&envelope).expect("envelope JSON"),
+                            ),
+                            ScriptedResponse::LastHead => {
+                                let envelope = last_envelope
+                                    .lock()
+                                    .expect("last envelope")
+                                    .clone()
+                                    .expect("previous receipt");
+                                (
+                                    200,
+                                    serde_json::to_string(&envelope).expect("last head JSON"),
+                                )
+                            }
+                            ScriptedResponse::Receipt(keys, cert) => {
+                                let candidate: CheckpointHead =
+                                    serde_json::from_slice(request_body(&request))
+                                        .expect("checkpoint candidate");
+                                let envelope =
+                                    keys.sign_checkpoint(candidate, cert).expect("sign receipt");
+                                let body = serde_json::to_string(&envelope).expect("receipt JSON");
+                                *last_envelope.lock().expect("last envelope") = Some(envelope);
+                                (200, body)
+                            }
+                        };
+                        let reason = match status {
+                            200 => "OK",
+                            404 => "Not Found",
+                            503 => "Service Unavailable",
+                            _ => "Internal Server Error",
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream
+                            .write_all(response.as_bytes())
+                            .await
+                            .expect("write response");
+                    });
+                }
+            }
+        });
+        ScriptedWitness {
+            base_url: format!("http://{addr}"),
+            requests,
+            task,
+        }
+    }
+
+    fn policy_config(base_url: &str, root_hex: &str, min_epoch: Option<&str>) -> CheckpointConfig {
+        CheckpointConfig::parse_config(
+            Some("5"),
+            Some(&format!("{base_url}/v1/checkpoints")),
+            None,
+            Some(PUSH_TOKEN),
+            Some(root_hex),
+            min_epoch,
+        )
+        .expect("policy config")
+        .expect("enabled")
+    }
+
+    async fn assert_remote_halt(
+        db_path: &Path,
+        snapshot: &CheckpointSnapshot,
+        first: SignedCheckpoint,
+        second: SignedCheckpoint,
+        expected_reason: &str,
+    ) {
+        let witness = start_scripted_witness(vec![
+            ScriptedResponse::Envelope(first),
+            ScriptedResponse::Envelope(second),
+        ])
+        .await;
+        let mut worker = CheckpointWorker::new(policy_config(
+            &witness.base_url,
+            &policy_fixture().root_hex(),
+            None,
+        ))
+        .expect("policy worker");
+
+        assert_eq!(
+            worker.step(snapshot.clone(), db_path).await,
+            CheckpointStep::Unchanged {
+                head_rowid: snapshot.head_rowid
+            }
+        );
+        assert_eq!(witness.request_count(), 1);
+        let halted = worker.step(snapshot.clone(), db_path).await;
+        assert!(
+            matches!(halted, CheckpointStep::Halted { ref reason } if reason.contains(expected_reason)),
+            "expected {expected_reason}, got {halted:?}"
+        );
+        assert_eq!(witness.request_count(), 2);
+        assert!(matches!(
+            worker.step(snapshot.clone(), db_path).await,
+            CheckpointStep::Halted { .. }
+        ));
+        assert_eq!(witness.request_count(), 2, "halt performed network IO");
+    }
+
+    #[tokio::test]
+    async fn worker_halts_on_remote_checkpoint_sequence_regression() {
+        let dir = TempDir::new("sequence-fixture");
+        let db_path = dir.path("decoy.db");
+        let store = EventStore::open(&db_path).expect("open sequence store");
+        let snapshot = store.checkpoint_snapshot().expect("sequence snapshot");
+        let fixture = policy_fixture();
+        let keys = fixture.first_keys();
+        let high = signed_head(&snapshot, 2, None, &keys, fixture.first_epoch1.clone());
+        let low = signed_head(&snapshot, 1, None, &keys, fixture.first_epoch1.clone());
+        assert_remote_halt(&db_path, &snapshot, high, low, "moved backwards").await;
+    }
+
+    #[tokio::test]
+    async fn worker_halts_on_remote_epoch_and_binding_regressions() {
+        let dir = TempDir::new("binding-fixtures");
+        let db_path = dir.path("decoy.db");
+        let store = EventStore::open(&db_path).expect("open binding store");
+        let snapshot = store.checkpoint_snapshot().expect("binding snapshot");
+        let fixture = policy_fixture();
+        let first = fixture.first_keys();
+        let second = fixture.second_keys();
+        let reused_ed = fixture.reused_ed_keys();
+        let reused_ml = fixture.reused_ml_keys();
+
+        let epoch2 = signed_head(&snapshot, 1, None, &second, fixture.second_epoch2.clone());
+        let epoch1 = signed_head(
+            &snapshot,
+            2,
+            Some(&epoch2.checkpoint),
+            &first,
+            fixture.first_epoch1.clone(),
+        );
+        assert_remote_halt(&db_path, &snapshot, epoch2, epoch1, "epoch_regression").await;
+
+        let binding = signed_head(&snapshot, 1, None, &first, fixture.first_epoch1.clone());
+        let conflict = signed_head(
+            &snapshot,
+            2,
+            Some(&binding.checkpoint),
+            &second,
+            fixture.second_epoch1.clone(),
+        );
+        assert_remote_halt(
+            &db_path,
+            &snapshot,
+            binding.clone(),
+            conflict,
+            "same_epoch_key_conflict",
+        )
+        .await;
+
+        let reused_ed_head = signed_head(
+            &snapshot,
+            2,
+            Some(&binding.checkpoint),
+            &reused_ed,
+            fixture.reused_ed_epoch2.clone(),
+        );
+        assert_remote_halt(
+            &db_path,
+            &snapshot,
+            binding.clone(),
+            reused_ed_head,
+            "cross_epoch_key_reuse",
+        )
+        .await;
+
+        let reused_ml_head = signed_head(
+            &snapshot,
+            2,
+            Some(&binding.checkpoint),
+            &reused_ml,
+            fixture.reused_ml_epoch2.clone(),
+        );
+        assert_remote_halt(
+            &db_path,
+            &snapshot,
+            binding,
+            reused_ml_head,
+            "cross_epoch_key_reuse",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn worker_accepts_valid_remote_certificate_renewal() {
+        let dir = TempDir::new("remote-renewal");
+        let db_path = dir.path("decoy.db");
+        let store = EventStore::open(&db_path).expect("open renewal store");
+        let snapshot = store.checkpoint_snapshot().expect("renewal snapshot");
+        let fixture = policy_fixture();
+        let keys = fixture.first_keys();
+        let first = signed_head(&snapshot, 1, None, &keys, fixture.first_epoch1.clone());
+        let renewal = signed_head(
+            &snapshot,
+            2,
+            Some(&first.checkpoint),
+            &keys,
+            fixture.first_epoch1_renewal.clone(),
+        );
+        let witness = start_scripted_witness(vec![
+            ScriptedResponse::Envelope(first),
+            ScriptedResponse::Envelope(renewal),
+        ])
+        .await;
+        let mut worker =
+            CheckpointWorker::new(policy_config(&witness.base_url, &fixture.root_hex(), None))
+                .expect("renewal worker");
+        for _ in 0..2 {
+            assert_eq!(
+                worker.step(snapshot.clone(), &db_path).await,
+                CheckpointStep::Unchanged {
+                    head_rowid: snapshot.head_rowid
+                }
+            );
+        }
+        assert_eq!(witness.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn worker_halts_on_receipt_below_minimum_epoch() {
+        let dir = TempDir::new("receipt-floor");
+        let db_path = dir.path("decoy.db");
+        let mut store = EventStore::open(&db_path).expect("open receipt store");
+        append_rows(&mut store, "receipt-floor", 1);
+        let snapshot = store.checkpoint_snapshot().expect("receipt snapshot");
+        let fixture = policy_fixture();
+        let witness = start_scripted_witness(vec![
+            ScriptedResponse::Raw(404, "{\"error\":\"no_checkpoints\"}".to_string()),
+            ScriptedResponse::Receipt(fixture.first_keys(), fixture.first_epoch1.clone()),
+        ])
+        .await;
+        let mut worker = CheckpointWorker::new(policy_config(
+            &witness.base_url,
+            &fixture.root_hex(),
+            Some("2"),
+        ))
+        .expect("receipt worker");
+
+        let halted = worker.step(snapshot.clone(), &db_path).await;
+        assert!(
+            matches!(halted, CheckpointStep::Halted { ref reason } if reason.contains("epoch_below_minimum")),
+            "got {halted:?}"
+        );
+        assert_eq!(witness.request_count(), 2);
+        assert!(matches!(
+            worker.step(snapshot, &db_path).await,
+            CheckpointStep::Halted { .. }
+        ));
+        assert_eq!(witness.request_count(), 2, "halt performed network IO");
+    }
+
+    #[tokio::test]
+    async fn worker_accepts_fresh_key_rotation_on_new_receipt() {
+        let dir = TempDir::new("receipt-rotation");
+        let db_path = dir.path("decoy.db");
+        let mut store = EventStore::open(&db_path).expect("open rotation store");
+        append_rows(&mut store, "receipt-rotation", 1);
+        let fixture = policy_fixture();
+        let witness = start_scripted_witness(vec![
+            ScriptedResponse::Raw(404, "{\"error\":\"no_checkpoints\"}".to_string()),
+            ScriptedResponse::Receipt(fixture.first_keys(), fixture.first_epoch1.clone()),
+            ScriptedResponse::LastHead,
+            ScriptedResponse::Receipt(fixture.second_keys(), fixture.second_epoch2.clone()),
+        ])
+        .await;
+        let mut worker = CheckpointWorker::new(policy_config(
+            &witness.base_url,
+            &fixture.root_hex(),
+            Some("1"),
+        ))
+        .expect("rotation worker");
+
+        assert!(matches!(
+            worker
+                .step(
+                    store.checkpoint_snapshot().expect("first snapshot"),
+                    &db_path
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 1,
+                ..
+            }
+        ));
+        append_rows(&mut store, "receipt-rotation", 1);
+        assert!(matches!(
+            worker
+                .step(
+                    store.checkpoint_snapshot().expect("second snapshot"),
+                    &db_path
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 2,
+                ..
+            }
+        ));
+        assert_eq!(witness.request_count(), 4);
+    }
+
+    #[tokio::test]
+    async fn worker_keeps_remote_epoch_histories_independent_by_store() {
+        let first_dir = TempDir::new("independent-store-a");
+        let second_dir = TempDir::new("independent-store-b");
+        let first_db = first_dir.path("decoy.db");
+        let second_db = second_dir.path("decoy.db");
+        let first_store = EventStore::open(&first_db).expect("open first store");
+        let second_store = EventStore::open(&second_db).expect("open second store");
+        let first_snapshot = first_store.checkpoint_snapshot().expect("first snapshot");
+        let second_snapshot = second_store.checkpoint_snapshot().expect("second snapshot");
+        let fixture = policy_fixture();
+        let first_head = signed_head(
+            &first_snapshot,
+            1,
+            None,
+            &fixture.second_keys(),
+            fixture.second_epoch2.clone(),
+        );
+        let second_head = signed_head(
+            &second_snapshot,
+            1,
+            None,
+            &fixture.first_keys(),
+            fixture.first_epoch1.clone(),
+        );
+        let witness = start_scripted_witness(vec![
+            ScriptedResponse::Envelope(first_head),
+            ScriptedResponse::Envelope(second_head),
+        ])
+        .await;
+        let mut worker =
+            CheckpointWorker::new(policy_config(&witness.base_url, &fixture.root_hex(), None))
+                .expect("independent-store worker");
+
+        assert_eq!(
+            worker.step(first_snapshot.clone(), &first_db).await,
+            CheckpointStep::Unchanged {
+                head_rowid: first_snapshot.head_rowid
+            }
+        );
+        assert_eq!(
+            worker.step(second_snapshot.clone(), &second_db).await,
+            CheckpointStep::Unchanged {
+                head_rowid: second_snapshot.head_rowid
+            }
+        );
+        assert_eq!(witness.request_count(), 2);
+    }
+}
