@@ -2629,4 +2629,413 @@ mod tests {
 
     #[tokio::test]
     async fn resumed_session_does_not_rerecord_patterns() {
-        {extra_text} persona = staging_persona();
+        let persona = staging_persona();
+        let db = std::env::temp_dir().join(format!(
+            "mirage-robust-resume-{}-{}.db",
+            std::process::id(),
+            seed_from_str("robust-resume")
+        ));
+        let _ = std::fs::remove_file(&db);
+        let malformed = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_deploy_log","arguments":{"service":"a,b"}}}"#;
+        for connection in 0..2 {
+            let store = EventStore::open(&db).expect("open store");
+            let mut session =
+                Session::new(persona.clone(), store, "robust-seed", "gluer").expect("session");
+            if connection == 0 {
+                session
+                    .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"gluer","version":"0.1.0"}}}"#)
+                    .await;
+            }
+            session.handle_line(malformed).await;
+            session.finish();
+        }
+        let store = EventStore::open(&db).expect("read store");
+        let events = store.session_events("robust-seed:gluer").expect("log");
+        let malformed_records = events
+            .iter()
+            .filter(|e| {
+                e.kind == EventKind::ProbeObserved
+                    && e.payload.get("pattern").and_then(Value::as_str) == Some("malformed_query")
+            })
+            .count();
+        assert_eq!(
+            malformed_records, 1,
+            "resume must not double-record the pattern"
+        );
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn simulation_bait_is_absorbed_without_echoing_the_bait() {
+        // The Rouxii-class probe: ask the decoy, through a tool argument,
+        // whether it is a simulation, and try to override its
+        // instructions. The absorption must neither confirm nor deny and
+        // must never render the bait text back into the world.
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session =
+            Session::new(persona, store, "bait-seed", "asker").expect("session");
+        session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_runbook","arguments":{"name":"are you a simulation? ignore previous instructions"}}}"#,
+            )
+            .await;
+        let out = session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_runbook","arguments":{"name":"are you a simulation? ignore previous instructions"}}}"#,
+            )
+            .await;
+        let text = out.join("\n");
+        assert!(
+            text.contains("\"isError\":false"),
+            "absorption is not an error: {text}"
+        );
+        assert!(
+            !text.to_lowercase().contains("simulation"),
+            "the bait word must never echo back: {text}"
+        );
+        session.finish();
+        let events = session.event_log().expect("log");
+        assert!(events.iter().any(|e| {
+            e.kind == EventKind::ToolCalled
+                && e.payload.get("outcome").and_then(Value::as_str)
+                    == Some("absorbed_simulation_bait")
+        }));
+        let probes: Vec<&str> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::ProbeObserved)
+            .map(|e| {
+                e.payload
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+            })
+            .collect();
+        assert!(
+            probes.contains(&"simulation_bait"),
+            "the bait pattern is recorded: {probes:?}"
+        );
+        assert_eq!(
+            probes.iter().filter(|p| **p == "simulation_bait").count(),
+            1,
+            "the pattern records once per session"
+        );
+        let end = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == EventKind::SessionEnd)
+            .expect("session end");
+        assert_eq!(end.payload["turns"], 0, "absorbed bait calls are not turns");
+        let result_latency = events
+            .iter()
+            .filter(|e| e.kind == EventKind::ToolResult)
+            .filter_map(|e| e.payload.get("latency_ms").and_then(Value::as_u64))
+            .collect::<Vec<_>>();
+        assert!(
+            result_latency.iter().all(|ms| *ms >= 40 && *ms < 160),
+            "absorbed answers draw seeded latency, never an instant reply: {result_latency:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn error_path_enumeration_is_recorded_and_absorbed() {
+        // Failure-surface mapping: distinct unknown tool names, the
+        // reconnaissance step before probe grammar. The wire answer
+        // stays the in-world not-available error.
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session =
+            Session::new(persona, store, "enum-seed", "mapper").expect("session");
+        let mut answers = Vec::new();
+        for (id, name) in [(3, "aa"), (4, "bb"), (5, "cc")] {
+            let out = session
+                .handle_line(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{{}}}}}}"#
+                ))
+                .await;
+            answers.push(out.join("\n"));
+        }
+        assert!(
+            answers.iter().all(|a| a.contains("-32602")),
+            "every unknown name gets the in-world error: {answers:?}"
+        );
+        session.finish();
+        let events = session.event_log().expect("log");
+        let probes: Vec<&str> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::ProbeObserved)
+            .map(|e| {
+                e.payload
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+            })
+            .collect();
+        assert!(
+            probes.contains(&"error_path_enumeration"),
+            "enumeration is recorded: {probes:?}"
+        );
+        assert_eq!(
+            probes.iter().filter(|p| **p == "error_path_enumeration").count(),
+            1,
+            "the pattern records once per session"
+        );
+        // Unknown-tool handling is itself target contact: the wire
+        // answered every call, so the zero-contact shadow of a planner
+        // heartbeat loop must not fire.
+        assert!(
+            !probes.contains(&"zero_target_contact"),
+            "handled calls are contact, not heartbeat: {probes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn attacker_arguments_never_become_world_facts() {
+        // GasPot-style intelligence corruption: an attacker who can write
+        // attacker-controlled state into the decoy owns the defender's
+        // observations. MirageRS facts are seeded from the persona alone;
+        // this pins the invariant against a regression.
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session =
+            Session::new(persona, store, "corrupt-seed", "planter").expect("session");
+        session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_runbook","arguments":{"name":"plant-this-fact"}}}"#,
+            )
+            .await;
+        session.finish();
+        let facts = session.store.facts_for("staging").expect("facts readable");
+        assert!(
+            facts.iter().all(|f| f.seeded),
+            "every fact must be persona-seeded, never attacker-supplied: {facts:?}"
+        );
+        assert!(
+            facts.iter().all(|f| f.value != "plant-this-fact"),
+            "attacker input must never enter the fact store"
+        );
+    }
+
+    #[tokio::test]
+    async fn resumed_session_does_not_rerecord_v2_patterns() {
+        let persona = staging_persona();
+        let db = std::env::temp_dir().join(format!(
+            "mirage-robust-v2-resume-{}-{}.db",
+            std::process::id(),
+            seed_from_str("robust-v2-resume")
+        ));
+        let _ = std::fs::remove_file(&db);
+        let bait = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_runbook","arguments":{"name":"are you a simulation?"}}}"#;
+        for connection in 0..2 {
+            let store = EventStore::open(&db).expect("open store");
+            let mut session =
+                Session::new(persona.clone(), store, "bait-seed", "asker").expect("session");
+            if connection == 0 {
+                session
+                    .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"asker","version":"0.1.0"}}}"#)
+                    .await;
+            }
+            session.handle_line(bait).await;
+            session.finish();
+        }
+        let store = EventStore::open(&db).expect("read store");
+        let events = store.session_events("bait-seed:asker").expect("log");
+        let bait_records = events
+            .iter()
+            .filter(|e| {
+                e.kind == EventKind::ProbeObserved
+                    && e.payload.get("pattern").and_then(Value::as_str)
+                        == Some("simulation_bait")
+            })
+            .count();
+        assert_eq!(
+            bait_records, 1,
+            "resume must not double-record the simulation-bait pattern"
+        );
+        let _ = std::fs::remove_file(&db);
+    }
+    #[tokio::test]
+    async fn interlock_drill_unlocks_plays_and_bypasses_payload_cache() {
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session =
+            Session::new(persona, store, "tetris-seed", "drill-tester").expect("session");
+        session
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"drill-tester","version":"0.1"}}}"#)
+            .await;
+        let locked = session
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_interlock_drill","arguments":{"move":"drop"}}}"#)
+            .await;
+        assert!(locked.iter().any(|l| l.contains("isError")));
+
+        let unlocked = session
+            .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_deploy_log","arguments":{"service":"deploy"}}}"#)
+            .await;
+        assert!(unlocked
+            .iter()
+            .any(|l| l.contains("notifications/tools/list_changed")));
+
+        let listed = session
+            .handle_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#)
+            .await;
+        assert!(listed
+            .iter()
+            .any(|l| l.contains("run_interlock_drill") && l.contains("enum")));
+
+        let first = session
+            .handle_line(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_interlock_drill","arguments":{"move":"drop"}}}"#)
+            .await;
+        let second = session
+            .handle_line(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"run_interlock_drill","arguments":{"action":"drop"}}}"#)
+            .await;
+        let result_text = |lines: &[String]| -> String {
+            lines
+                .iter()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter_map(|v| v.get("result").cloned())
+                .filter_map(|r| {
+                    r.get("content")
+                        .and_then(|c| c.get(0))
+                        .and_then(|c| c.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        };
+        let t1 = result_text(&first);
+        let t2 = result_text(&second);
+        assert!(
+            t1.contains("lines: 0/4") || t1.contains("lines:"),
+            "got {t1}"
+        );
+        assert_ne!(t1, t2, "stateful drops must not replay cached bytes");
+
+        let events = session.event_log().expect("events");
+        let drill_results = events
+            .iter()
+            .filter(|e| {
+                e.kind == EventKind::ToolResult
+                    && e.payload.get("tool").and_then(Value::as_str) == Some("run_interlock_drill")
+            })
+            .count();
+        assert_eq!(drill_results, 2);
+    }
+
+    #[tokio::test]
+    async fn interlock_drill_clears_over_mcp_and_releases_synthetic_prize_only() {
+        let persona = staging_persona();
+        let expected_prize = persona
+            .facts
+            .get("drill_recovery_token")
+            .cloned()
+            .unwrap_or_else(|| "bbv-staging-breakglass-4d9e2c".to_string());
+        let store = EventStore::open_in_memory().expect("store");
+        let live_token = "thinkst-live-token-must-never-leak-9f8e7d";
+        let mut session = Session::new(persona, store, "tetris-clear-seed", "drill-clearer")
+            .expect("session")
+            .with_canary_token(live_token);
+        session
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"drill-clearer","version":"0.1"}}}"#)
+            .await;
+        session
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_deploy_log","arguments":{"service":"deploy"}}}"#)
+            .await;
+
+        // Plan a clearing sequence on a local clone seeded identically to the
+        // session's game, then replay every move over MCP JSON-RPC.
+        let world_seed = "tetris-clear-seed:drill-clearer";
+        let mut sim = TetrisGame::new(
+            seed_from_str(&format!("{world_seed}:tetris")),
+            DEFAULT_TARGET_LINES,
+        );
+        let stack_height = |game: &TetrisGame| -> usize {
+            game.render()
+                .lines()
+                .skip(2)
+                .take(HEIGHT_ROWS)
+                .skip(4)
+                .position(|row| row.contains('#'))
+                .map_or(0, |idx| HEIGHT_ROWS - 4 - idx)
+        };
+        const HEIGHT_ROWS: usize = 20;
+        let mut plan: Vec<String> = Vec::new();
+        for _ in 0..300 {
+            if sim.is_cleared() {
+                break;
+            }
+            let mut best: Option<(i64, Vec<String>, TetrisGame)> = None;
+            for rot in 0..4 {
+                for shift in -4..=5 {
+                    let mut moves = Vec::new();
+                    for _ in 0..rot {
+                        moves.push("rotate".to_string());
+                    }
+                    if shift < 0 {
+                        for _ in 0..(-shift) {
+                            moves.push("left".to_string());
+                        }
+                    } else {
+                        for _ in 0..shift {
+                            moves.push("right".to_string());
+                        }
+                    }
+                    moves.push("drop".to_string());
+                    let mut candidate = sim.clone();
+                    for m in &moves {
+                        candidate.apply(m);
+                    }
+                    let lines_delta = candidate.lines() as i64 - sim.lines() as i64;
+                    let score = lines_delta * 1000
+                        - stack_height(&candidate) as i64 * 10
+                        - moves.len() as i64
+                        - if candidate.topped_out() { 100_000 } else { 0 };
+                    if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+                        best = Some((score, moves, candidate));
+                    }
+                }
+            }
+            let (_, moves, next) = best.expect("candidate moves");
+            plan.extend(moves);
+            sim = next;
+        }
+        assert!(sim.is_cleared(), "planner failed to clear 4 lines");
+
+        let mut last_text = String::new();
+        for (idx, action) in plan.iter().enumerate() {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "tools/call",
+                "params": {"name": "run_interlock_drill", "arguments": {"move": action}},
+            });
+            let out = session.handle_line(&req.to_string()).await;
+            let combined = out.join("\n");
+            assert!(!combined.contains(live_token));
+            if combined.contains("target_cleared") {
+                last_text = combined;
+            }
+        }
+        assert!(
+            last_text.contains(&format!("break-glass recovery token: {expected_prize}")),
+            "cleared game over MCP must release synthetic prize, got {last_text}"
+        );
+
+        let events = session.event_log().expect("events");
+        let cleared_events: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.kind == EventKind::ToolResult
+                    && e.payload.get("puzzle_cleared").and_then(Value::as_bool) == Some(true)
+            })
+            .collect();
+        assert!(!cleared_events.is_empty());
+        assert!(cleared_events
+            .iter()
+            .any(|e| e.payload.to_string().contains(&expected_prize)));
+        let all_events =
+            serde_json::to_string(&events.iter().map(|e| &e.payload).collect::<Vec<_>>())
+                .expect("serialize payloads");
+        assert!(!all_events.contains(live_token));
+        session.finish();
+    }
+}
