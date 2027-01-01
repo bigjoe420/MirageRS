@@ -132,6 +132,11 @@ audits return nonzero and never print PASS. Exact residual limits remain:
 
 Operator workflow:
 
+The complete lifecycle procedure is in the
+[Certificate operator runbook](CERTIFICATE-OPERATOR-RUNBOOK.md). Its automated
+drills and human operational validation are required before any separately
+authorized production rotation.
+
 The witness listener is loopback-only. For a second physical host, keep
 `MIRAGE_WITNESS_LISTEN=127.0.0.1:9787` on the witness and create an SSH local
 forward on the decoy host:
