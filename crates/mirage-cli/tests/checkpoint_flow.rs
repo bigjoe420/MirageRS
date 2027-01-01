@@ -2602,4 +2602,215 @@ mod operator_runbook {
             backup_before
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compromise_anchor_new_store_and_evidence_preservation() {
+        let dir = TempDir::new();
+        let root_dir = dir.path("root");
+        run_ok(vec![
+            "checkpoint-keygen".to_string(),
+            "--out-dir".to_string(),
+            root_dir.display().to_string(),
+            "--days".to_string(),
+            "30".to_string(),
+        ]);
+        let root_pub = std::fs::read_to_string(root_dir.join("root-pub.hex"))
+            .expect("root public key")
+            .trim()
+            .to_string();
+        let initial_cert = load_cert(&root_dir.join("root-cert.json"));
+        let old_witness_db = dir.path("old-witness.db");
+        let (old_url, old_task) = start_witness(
+            &old_witness_db,
+            load_keys(&root_dir),
+            initial_cert,
+            PUSH_TOKEN,
+            &root_pub,
+            1,
+        )
+        .await;
+        let old_decoy_db = dir.path("old-decoy.db");
+        let mut old_store = EventStore::open(&old_decoy_db).expect("open old decoy");
+        let old_store_id = old_store
+            .checkpoint_snapshot()
+            .expect("old store identity")
+            .store_id;
+        old_store
+            .append(
+                "compromise-runbook",
+                EventKind::ToolCalled,
+                json!({"tool": "read_runbook", "n": 0}),
+            )
+            .expect("append anchor row");
+        let mut old_worker = worker(&old_url, &root_pub, 1, PUSH_TOKEN);
+        assert!(matches!(
+            old_worker
+                .step(
+                    old_store.checkpoint_snapshot().expect("anchor snapshot"),
+                    &old_decoy_db,
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 1,
+                head_rowid: 1,
+            }
+        ));
+
+        let retained_history = export_pages(&old_url, &old_store_id, 1).await;
+        assert_eq!(retained_history.len(), 1);
+        let retained_anchor = retained_history[0].clone();
+        let anchor_seq = retained_anchor.checkpoint.checkpoint_seq;
+        let anchor_digest =
+            mirage_core::checkpoint::checkpoint_digest_hex(&retained_anchor.checkpoint)
+                .expect("anchor digest");
+        old_store
+            .append(
+                "compromise-runbook",
+                EventKind::ToolCalled,
+                json!({"tool": "read_runbook", "n": 1}),
+            )
+            .expect("append post-anchor row");
+        assert!(matches!(
+            old_worker
+                .step(
+                    old_store
+                        .checkpoint_snapshot()
+                        .expect("post-anchor snapshot"),
+                    &old_decoy_db,
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 2,
+                head_rowid: 2,
+            }
+        ));
+        let full_old = export_pages(&old_url, &old_store_id, 1).await;
+        assert_eq!(full_old.len(), 2);
+        let prefix: Vec<SignedCheckpoint> = full_old
+            .iter()
+            .filter(|envelope| envelope.checkpoint.checkpoint_seq <= anchor_seq)
+            .cloned()
+            .collect();
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix.last(), Some(&retained_anchor));
+        assert_eq!(
+            prefix.last().expect("prefix tip").checkpoint.checkpoint_seq,
+            anchor_seq
+        );
+        stop_witness(old_task).await;
+        drop(old_store);
+
+        let evidence_dir = dir.path("evidence");
+        std::fs::create_dir(&evidence_dir).expect("create compromise evidence");
+        std::fs::copy(&old_decoy_db, evidence_dir.join("old-decoy.db"))
+            .expect("preserve old decoy database");
+        std::fs::copy(&old_witness_db, evidence_dir.join("old-witness.db"))
+            .expect("preserve old witness ledger");
+        write_export(&evidence_dir.join("old-prefix.json"), &prefix);
+        write_export(&evidence_dir.join("old-full.json"), &full_old);
+        std::fs::write(
+            evidence_dir.join("anchor.json"),
+            serde_json::to_vec_pretty(&json!({
+                "store_id": old_store_id.clone(),
+                "checkpoint_seq": anchor_seq,
+                "final_checkpoint_digest": anchor_digest.clone(),
+                "minimum_epoch": 2,
+            }))
+            .expect("anchor record JSON"),
+        )
+        .expect("write independent anchor record");
+        let evidence_before = directory_snapshot(&evidence_dir);
+
+        assert_ne!(PUSH_TOKEN, RECOVERY_PUSH_TOKEN);
+        assert!(RECOVERY_PUSH_TOKEN.len() >= 32);
+        assert!(RECOVERY_PUSH_TOKEN.bytes().all(|b| b.is_ascii_graphic()));
+        let new_keys = dir.path("new-keys");
+        run_ok(vec![
+            "checkpoint-online-keygen".to_string(),
+            "--out-dir".to_string(),
+            new_keys.display().to_string(),
+        ]);
+        let new_cert_path = dir.path("new-epoch2.json");
+        issue_cert(&root_dir, &new_keys, &new_cert_path, 2, true);
+        let new_witness_db = dir.path("new-witness.db");
+        let (new_url, new_task) = start_witness(
+            &new_witness_db,
+            load_keys(&new_keys),
+            load_cert(&new_cert_path),
+            RECOVERY_PUSH_TOKEN,
+            &root_pub,
+            2,
+        )
+        .await;
+        let new_decoy_db = dir.path("new-decoy.db");
+        let mut new_store = EventStore::open(&new_decoy_db).expect("open new decoy");
+        let new_store_id = new_store
+            .checkpoint_snapshot()
+            .expect("new store identity")
+            .store_id;
+        assert_ne!(old_store_id, new_store_id);
+        new_store
+            .append(
+                "compromise-runbook",
+                EventKind::ToolCalled,
+                json!({"tool": "read_runbook", "n": 0}),
+            )
+            .expect("append new-store row");
+        let mut new_worker = worker(&new_url, &root_pub, 2, RECOVERY_PUSH_TOKEN);
+        assert!(matches!(
+            new_worker
+                .step(
+                    new_store.checkpoint_snapshot().expect("new store snapshot"),
+                    &new_decoy_db,
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 1,
+                head_rowid: 1,
+            }
+        ));
+        let new_envelopes = export_pages(&new_url, &new_store_id, 1).await;
+        assert_eq!(new_envelopes.len(), 1);
+        stop_witness(new_task).await;
+        drop(new_store);
+
+        let new_export = dir.path("new-store.json");
+        write_export(&new_export, &new_envelopes);
+        let new_audit = audit(&new_decoy_db, &root_pub, &new_export, 2);
+        assert!(
+            new_audit.status.success(),
+            "new-store audit failed: {}",
+            String::from_utf8_lossy(&new_audit.stderr)
+        );
+        let prefix_audit = audit(
+            &evidence_dir.join("old-decoy.db"),
+            &root_pub,
+            &evidence_dir.join("old-prefix.json"),
+            1,
+        );
+        assert!(prefix_audit.status.success());
+        let prefix_stdout = String::from_utf8_lossy(&prefix_audit.stdout);
+        assert!(prefix_stdout.contains(&format!("through checkpoint_seq {anchor_seq}")));
+        assert!(prefix_stdout.contains(&format!("final_checkpoint_digest={anchor_digest}")));
+        let old_full_audit = audit(
+            &evidence_dir.join("old-decoy.db"),
+            &root_pub,
+            &evidence_dir.join("old-full.json"),
+            1,
+        );
+        assert!(old_full_audit.status.success());
+        let old_full_raised_floor = audit(
+            &evidence_dir.join("old-decoy.db"),
+            &root_pub,
+            &evidence_dir.join("old-full.json"),
+            2,
+        );
+        assert!(!old_full_raised_floor.status.success());
+        assert!(
+            String::from_utf8_lossy(&old_full_raised_floor.stderr).contains("epoch_below_minimum")
+        );
+        assert!(!String::from_utf8_lossy(&old_full_raised_floor.stdout)
+            .contains("verify-witness: PASS"));
+        assert_eq!(directory_snapshot(&evidence_dir), evidence_before);
+    }
 }
