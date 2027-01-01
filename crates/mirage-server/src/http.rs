@@ -2098,6 +2098,8 @@ mod tests {
         );
     }
     const TEST_BYPASS_TOKEN: &str = "bypass-test-token-0123456789abcdef0123456789abcdef";
+    const TEST_PREVIOUS_BYPASS_TOKEN: &str =
+        "previous-bypass-test-token-0123456789abcdef0123456789";
 
     async fn start_bypass_server(
         seed: &str,
@@ -2210,6 +2212,35 @@ mod tests {
             assert_eq!(auth_resp.status, base_resp.status);
             assert_eq!(auth_resp.body, base_resp.body);
         }
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn bypass_expired_previous_token_is_wire_identical_to_absent() {
+        let db = temp_db("bypass-expired-previous");
+        let config = crate::bypass::BypassConfig::from_values(
+            Some(TEST_BYPASS_TOKEN),
+            Some(TEST_PREVIOUS_BYPASS_TOKEN),
+            0,
+        )
+        .expect("config ok");
+        let addr = start_bypass_server("bypass-expired", &db, config).await;
+        let expired = format!("Authorization: Bearer {TEST_PREVIOUS_BYPASS_TOKEN}");
+        let baseline = post_extra(addr, None, &init_frame("bypass-expired", false), &[]).await;
+        let tested = post_extra(addr, None, &init_frame("bypass-expired", false), &[expired]).await;
+
+        assert_ne!(tested.status, 401, "never emit 401");
+        assert_eq!(tested.status, baseline.status);
+        assert_eq!(
+            wire_shape(&tested),
+            wire_shape(&baseline),
+            "expired previous token must be wire-indistinguishable from no credential"
+        );
+        assert!(tested.header("www-authenticate").is_none());
+        assert_eq!(
+            tested.json()["result"]["serverInfo"]["name"],
+            "mirage-server"
+        );
         let _ = std::fs::remove_file(&db);
     }
 
