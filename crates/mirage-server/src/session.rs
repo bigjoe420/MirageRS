@@ -2356,7 +2356,7 @@ mod tests {
             )
             .await;
         let text_of = |lines: &[String]| -> String {
-            for line in lines:
+            for line in lines {
                 if let Ok(frame) = serde_json::from_str::<Value>(line) {
                     if let Some(text) = frame
                         .get("result")
@@ -2368,6 +2368,7 @@ mod tests {
                         return text.to_string();
                     }
                 }
+            }
             String::new()
         };
         let a = text_of(&first);
