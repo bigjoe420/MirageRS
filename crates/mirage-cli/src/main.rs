@@ -15,6 +15,7 @@ use mirage_server::session::Session;
 mod checkpoint;
 mod detection;
 mod issuer;
+mod liveness;
 mod tail;
 
 const USAGE: &str = "mirage-cli: MirageRS operator console
@@ -35,6 +36,10 @@ USAGE:
                                                  Recover verified certificate history without selecting active legacy keys
     mirage-cli verify-witness --db FILE --root-pub HEX_OR_FILE (--witness-url URL | --export FILE) [--min-epoch N]
                                                  Audit a database copy against externally witnessed checkpoints
+    mirage-cli check-liveness --witness-url URL --read-token-file FILE
+                                                 Fail-closed external health check (HTTPS required off-loopback)
+    mirage-cli clear-liveness-halt --db FILE --store-id HEX --reviewed
+                                                 Clear a latched halt locally after human incident review
     mirage-cli --help                              Show this text
 ";
 
@@ -149,6 +154,32 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("mirage-cli verify-witness: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("check-liveness") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            match runtime.block_on(liveness::run_check_liveness(&args)) {
+                Ok(output) => {
+                    println!("{output}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mirage-cli check-liveness: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("clear-liveness-halt") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            match liveness::run_clear_liveness_halt(&args) {
+                Ok(output) => {
+                    println!("{output}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mirage-cli clear-liveness-halt: {e}");
                     ExitCode::from(1)
                 }
             }

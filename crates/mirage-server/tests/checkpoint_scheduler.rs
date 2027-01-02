@@ -3,13 +3,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use mirage_core::liveness::CheckpointLivenessStatus;
 use mirage_core::persona::PersonaFile;
 use mirage_core::store::EventStore;
 use mirage_core::EventKind;
 use mirage_pq::{OnlineSigningKeys, SignedCheckpoint, SignedRootCert};
 use mirage_server::checkpoint::{
-    run_checkpoint_scheduler, CheckpointConfig, CheckpointStep, CheckpointWorker,
+    run_checkpoint_scheduler, run_checkpoint_scheduler_observed, CheckpointConfig, CheckpointStep,
+    CheckpointWorker,
 };
+use mirage_server::liveness::CheckpointHealth;
 use mirage_server::session::Session;
 use mirage_witness::server::serve_listener;
 use mirage_witness::WitnessState;
@@ -62,7 +65,13 @@ fn fixture() -> &'static (String, [u8; 32], [u8; 32], SignedRootCert) {
     })
 }
 
-async fn start_witness(db_path: &Path) -> (String, Arc<WitnessState>, tokio::task::JoinHandle<()>) {
+async fn start_witness(
+    db_path: &Path,
+) -> (
+    String,
+    Arc<WitnessState>,
+    tokio::task::JoinHandle<Result<(), String>>,
+) {
     let (root_hex, ed, ml, cert) = fixture();
     let keys = OnlineSigningKeys::from_seeds(ed, ml).expect("keys from seeds");
     let state = Arc::new(
@@ -100,6 +109,34 @@ fn append_rows(store: &mut EventStore, session: &str, count: usize) {
             )
             .expect("append event");
     }
+}
+
+#[tokio::test]
+async fn checkpoint_health_observes_scheduler_success_and_exit() {
+    let dir = TempDir::new("observed-health");
+    let (base_url, _state, witness_task) = start_witness(&dir.path("witness.db")).await;
+    let db_path = dir.path("decoy.db");
+    let mut store = EventStore::open(&db_path).expect("open decoy store");
+    append_rows(&mut store, "observed-health", 1);
+    let health = Arc::new(CheckpointHealth::new(5));
+    let scheduler = tokio::spawn(run_checkpoint_scheduler_observed(
+        worker_config(&base_url),
+        db_path,
+        mirage_core::store::StoreLimits::default(),
+        Arc::clone(&health),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while health.status() != CheckpointLivenessStatus::Ok {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first successful cycle reports ok");
+    scheduler.abort();
+    scheduler.await.expect_err("scheduler was aborted");
+    assert_eq!(health.status(), CheckpointLivenessStatus::Failing);
+    witness_task.abort();
 }
 
 #[tokio::test]

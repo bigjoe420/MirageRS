@@ -267,6 +267,119 @@ Apply these decision rules:
 | Old mixed history needs an audit | Use floor 1 and the retained prefix-anchor comparison. |
 | Export spans multiple pages | Use `limit=100` plus `after_seq` until an empty page, then cut the anchor prefix. |
 
+## Checkpoint liveness operations
+
+Liveness monitoring is opt-in and HTTP-only. It uses a separate witness loopback
+listener, separate SQLite database, separate read credential, and one heartbeat
+credential per store. It never shares the witness ledger database or listener.
+The decoy's expected and actual send intervals must match. Set
+`late_after_secs >= 3 * expected_send_interval_secs`, with send intervals in
+`5..=300` and late thresholds in `15..=86400`. The allowlist uses version 1 and
+contains at most 64 entries including retired entries, with at least one active
+entry. Start from `docs/liveness-allowlist.example.json`, whose repeated hex
+strings are non-secret placeholders, not usable credentials.
+
+1. **Onboard a fresh store.** Require a fresh store ID from a fresh decoy
+   database. Generate each heartbeat token and the read token independently
+   with an OS CSPRNG producing at least 32 random bytes. Hex output is a suitable
+   ASCII graphic credential. Require distinct credentials and digests across
+   every store and across heartbeat, push, and read roles, including retired
+   entries. Witness startup rejects duplicate heartbeat digests and every
+   heartbeat/read/push digest collision.
+
+```bash
+# Run the two generation commands independently; do not echo either result.
+HEARTBEAT_TOKEN="$(openssl rand -hex 32)"
+READ_TOKEN="$(openssl rand -hex 32)"
+# Only this digest goes into the allowlist entry for the bound store.
+HEARTBEAT_DIGEST="$(printf '%s' "$HEARTBEAT_TOKEN" | openssl dgst -sha256 | awk '{print $2}')"
+```
+
+   Deliver the heartbeat token only to its bound decoy, its digest only to the witness allowlist,
+   and the read token only to the auditor/poller. Never print them in transcripts.
+   Do not place raw tokens in the allowlist. Store the read
+   token in an auditor-only file for `check-liveness --read-token-file`.
+
+2. **Configure matching intervals and separate protected paths.** Match
+   `MIRAGE_WITNESS_LIVENESS_INTERVAL_SECS` with that store's
+   `expected_send_interval_secs`; configure `late_after_secs` according to the
+   bounds above. Use distinct ledger and liveness loopback listeners and
+   databases. For cross-host operation, establish separate protected tunnels
+   for the checkpoint and liveness ports, normally 9787 and 9788:
+
+```bash
+# Decoy host, terminal 1: checkpoint tunnel to the witness loopback listener.
+ssh -N -L 127.0.0.1:9787:127.0.0.1:9787 witness-operator@witness-host
+# Auditor host, terminal 2: independent liveness tunnel to the witness.
+ssh -N -L 127.0.0.1:9788:127.0.0.1:9788 witness-operator@witness-host
+```
+
+   Set the decoy heartbeat URL to
+   `http://127.0.0.1:9788/v1/heartbeat` only when its own protected tunnel ends
+   at that loopback port. The witness liveness listener remains
+   `127.0.0.1:9788`. Never expose either loopback listener directly to an
+   untrusted network.
+
+3. **Start and confirm without exposing secrets.** Start or restart the witness
+   and HTTP decoy with the completed environment and allowlist. Confirm that
+   both listeners bound successfully and that the store reaches authenticated
+   `communication=healthy`, `integrity=ok`, with no pending halt, pending
+   failure, or persistence fault. On the external auditor host, run:
+
+```bash
+./target/debug/mirage-cli check-liveness --witness-url http://127.0.0.1:9788 \
+  --read-token-file /secure/liveness-read-token
+```
+
+   Plain HTTP is accepted only for a literal loopback IP. Otherwise use an HTTPS
+   URL ending in `/v1/liveness`. The CLI uses bundled public WebPKI roots and
+   does not automatically trust private or self-signed certificate authorities.
+   A nonzero exit is only a monitoring signal; an existing external scheduler
+   or monitoring service must act on it. No schedule is installed by this
+   runbook.
+
+4. **Exercise state transitions on disposable hosts.** Test initial silence,
+   healthy heartbeat recovery, `unverified` after restart or clock anomaly,
+   `late` after the configured deadline, and durable `halted_latched`. Confirm
+   that equal and reverse-order receipts do not move anchors backward and that
+   one store cannot clear another store's pending signals or persistence fault.
+   Always preserve liveness evidence separately from ledger evidence. Do not treat a
+   heartbeat as proof that decoy software or event content is authentic.
+
+5. **Expect alerts during planned maintenance.** During planned maintenance, v1 has no suppression or mute
+   path. It produces ordinary `late` and non-healthy results.
+   Notify the incident response process through its existing change procedure;
+   do not add a hidden allowlist or status override.
+
+6. **Retire and replace rather than reuse.** Retire the old entry and add a
+   replacement with a new store ID and independently generated heartbeat token.
+   The 64-entry cap includes retired entries. Retired history remains visible,
+   while its states, durable or pending halts, pending failures, and persistence
+   faults do not fail overall health. Removing an entry removes it from served
+   status, history, and CLI evaluation; the CLI cannot detect that removal.
+   Preserve an external copy before removal if that history is required later.
+
+7. **Review before witness stop or halt clearance.** Before stopping the witness, inspect every active store for pending halts, pending failures, and
+   persistence faults. Defer the stop when possible until they are committed or
+   resolved, and preserve the status output. Restart discards these
+   process-local signals. After incident review, stop the witness, clear only
+   the named durable latch locally, preserve its transition, restart, and verify
+   communication independently:
+
+```bash
+./target/debug/mirage-cli clear-liveness-halt --db "$MIRAGE_WITNESS_LIVENESS_DB" \
+  --store-id "$STORE_ID" --reviewed
+```
+
+   Communication may return to `healthy` while `halted_latched` keeps aggregate
+   health failed. A decoy that remains halted will report again. Never claim an
+   unreceived or uncommitted halt report was durably latched.
+
+8. **Preserve the certificate dependency.** An expired, not-yet-valid, or
+   otherwise invalid certificate stops witness restart and therefore stops
+   witness-native monitoring. Follow the renewal or separately authorized
+   rotation procedure; never bypass certificate validity to restore monitoring.
+
 ## Evidence preservation
 
 Use create-new incident directories and record hashes of preserved files with a separately maintained manifest. Operators must never delete, overwrite, cut back, or roll back the original witness ledger to make pushing resume.
@@ -289,6 +402,10 @@ Policy and divergence failures require investigation before restart. Ordinary tr
 | Checkpoint-sequence regression | Preserve both tips and exports, disconnect writers, and investigate before any reconnect. |
 | Local witnessed-prefix divergence | Stop the worker and preserve the decoy and witness evidence. Do not cut back either chain. |
 | Ordinary transport outage | Restore the approved tunnel or listener. Preserve the unwitnessed tail and reconcile without deleting state. |
+| Evaluator stale (`evaluator_age_secs > 15`) | Preserve status output, check whether the evaluator or witness task exited, inspect storage errors and host scheduling, and restore the witness without weakening the threshold. |
+| Liveness storage failure | Keep the liveness database and ledger separate and unchanged, preserve status and error output, and restore or replace the liveness storage under auditor control. Do not alter ledger evidence to clear a monitoring fault. |
+| External-poller failure | Test the protected tunnel and read credential from the external host, distinguish poller failure from witness failure, and escalate loss of monitoring until the independent check is restored. |
+| Witness restart refused by certificate validity | An expired or not-yet-valid certificate stops witness restart and witness-native monitoring. Preserve the certificate and startup output, then renew or rotate under the authorized certificate procedure. |
 
 Epochs do not revoke stolen keys and do not detect compromise within the current epoch.
 
@@ -305,6 +422,13 @@ Static checks validate presence and wiring only. They prove that required comman
 
 Before calling this runbook operationally validated, a human operator and auditor must execute each procedure on disposable hosts without relying on implementation context. Automated drill transcripts may supplement, but cannot replace, that executed walkthrough. Record operator, auditor, UTC times, commands, exit statuses, observed outputs, discrepancies, and corrective actions.
 
+The human liveness gate requires `check-liveness` to run on a different physical host from the witness through the approved protected path. Demonstrate both
+witness-process death and witness-host death, require the external poller to
+exit nonzero, and record how the existing monitoring system responds.
+Automated loopback tests do not satisfy this gate: a simulated refused local connection is
+not proof of physical host-death detection. Also exercise ordinary planned
+maintenance and confirm that no suppression path hides the resulting alert.
+
 The following residual limits remain:
 
 - **Unwitnessed tail:** a transport outage can leave authentic decoy events that have not yet been witnessed.
@@ -312,5 +436,15 @@ The following residual limits remain:
 - **Push-token poisoning:** a token holder can front-run the next sequence with arbitrary anchoring data and halt legitimate auto-push. Token rotation does not remove an already witnessed malicious entry.
 - **Key custody:** compromise of the offline root key undermines all downstream certificates. Windows mounts do not provide the same confidentiality guarantees as POSIX `0600` file modes.
 - **Omitted ledger suffix:** an export can match an authentic prefix while omitting later witnessed entries.
+- **Liveness heartbeat-token forgery:** a decoy compromise holding that store's heartbeat token can fabricate heartbeats; liveness does not prove an unmodified decoy or authentic events.
+- **Liveness witness-host compromise:** liveness neither prevents nor reliably detects compromise of the witness host.
+- **Short outages:** outages shorter than `late_after_secs` are not detected.
+- **No notification delivery:** there is no built-in notification delivery; a local nonzero health-check exit is only a signal for an existing monitoring system.
+- **External-poller dependency:** witness-process or witness-host death is not detected without an external poller on another physical host.
+- **Uncommitted halt reports:** an unreceived halt, or an authenticated pending or failed write that never committed, is not durably latched.
+- **Restart loss:** process-local pending halts, pending failures, and persistence faults do not survive witness restart.
+- **Residual liveness-port connection exhaustion:** reachable clients can occupy connection slots until timeout, and excess connections may be dropped or closed.
+- **Allowlist removal:** removed entries disappear from served status and history; the CLI cannot detect their removal.
+- **Private/self-signed CA trust:** private/self-signed CA certificates are not automatically accepted and require separate trust support.
 
 A successful audit does not prove truthful future decoy events or the absence of an omitted witness suffix. Human operational validation remains pending until the required walkthrough is complete, and production rotation remains separately prohibited.

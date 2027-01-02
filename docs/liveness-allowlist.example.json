@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "stores": [
+    {
+      "store_id": "00000000000000000000000000000000",
+      "heartbeat_token_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected_send_interval_secs": 30,
+      "late_after_secs": 90,
+      "retired": false
+    },
+    {
+      "store_id": "11111111111111111111111111111111",
+      "heartbeat_token_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "expected_send_interval_secs": 30,
+      "late_after_secs": 90,
+      "retired": true
+    }
+  ]
+}

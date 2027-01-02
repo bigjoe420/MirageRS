@@ -17,6 +17,7 @@ use serde_json::Value;
 pub mod attribution;
 pub mod checkpoint;
 pub mod facts;
+pub mod liveness;
 pub mod persona;
 pub mod rng;
 pub mod robustness;
