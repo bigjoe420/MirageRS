@@ -42,7 +42,7 @@ pub enum PersonaError {
 }
 
 impl fmt::Display for PersonaError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PersonaError::Yaml { source } => {
                 write!(f, "persona file is not valid YAML: {source}")
