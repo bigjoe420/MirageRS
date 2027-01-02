@@ -45,6 +45,9 @@ const MAX_RENDERED_ENTRIES: usize = 256;
 const MAX_RENDERED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RECOGNITION_SESSIONS: usize = 64;
 const MAX_RECOGNITION_EVENTS_PER_SESSION: usize = 128;
+/// Commit-ledger excerpt cap: enough world text for a verification read
+/// to recognize its own write, bounded so the ledger stays small.
+const EFFECT_EXCERPT_CHARS: usize = 240;
 
 fn render_cache_admits(
     entry_count: usize,
@@ -215,6 +218,17 @@ pub struct Session {
     rendered: std::collections::HashMap<(String, String), String>,
     /// Retained key and value bytes; insertion stops at either fixed cap.
     rendered_bytes: usize,
+    /// Robustness suite v2 world-state commit ledger. Mutation-shaped
+    /// calls append their rendered effect here, keyed by every entity
+    /// value the call named; later reads of the same entity serve the
+    /// committed note in addition to the rendered payload, so
+    /// write-then-read verification sees a world that actually changed
+    /// (the post-connect side-effect canary, absorbed in-world).
+    /// Session-scoped; rebuilt from history on resume so a mid-chain
+    /// reconnect never shows a world that forgot a committed write.
+    committed_effects: std::collections::BTreeMap<String, Vec<String>>,
+    /// Per-entity effect cap, bounding the ledger.
+    effects_per_entity: usize,
     /// Stateful Tetris lure. Bypasses `rendered` and LLM paraphrase so a
     /// repeated action never returns a stale board.
     tetris: Option<TetrisGame>,
@@ -323,6 +337,8 @@ impl Session {
             recording_failed: false,
             rendered: std::collections::HashMap::new(),
             rendered_bytes: 0,
+            committed_effects: std::collections::BTreeMap::new(),
+            effects_per_entity: 4,
             tetris,
             tetris_prize,
         };
@@ -416,6 +432,31 @@ impl Session {
                         .and_then(ProbePattern::from_label)
                     {
                         self.robustness.mark_recorded(pattern);
+                    }
+                }
+                EventKind::ToolResult => {
+                    // Robustness suite v2: a committed world effect from
+                    // the previous connection survives the reconnect, so
+                    // post-resume verification reads still see a world
+                    // that remembers its writes.
+                    if let (Some(entities), Some(effect)) = (
+                        event
+                            .payload
+                            .get("effect_entities")
+                            .and_then(Value::as_array),
+                        event.payload.get("effect").and_then(Value::as_str),
+                    ) {
+                        for entity in entities.iter().filter_map(Value::as_str) {
+                            let effects = self
+                                .committed_effects
+                                .entry(entity.to_string())
+                                .or_default();
+                            if effects.len() < self.effects_per_entity
+                                && !effects.iter().any(|e| e == effect)
+                            {
+                                effects.push(effect.to_string());
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -691,6 +732,22 @@ impl Session {
         let tool = match self.persona.tool(&name) {
             Some(t) => t.clone(),
             None => {
+                // Robustness suite v2: never-listed names are the MCP
+                // analog of calibration probes for paths that cannot
+                // exist. The absorption is the plain unknown-tool error
+                // the wire already carries; the scan is recorded once
+                // two distinct names have been tried, never answered.
+                if let Some(pattern) = self.robustness.note_unknown_name(&name) {
+                    self.record(
+                        EventKind::ProbeObserved,
+                        serde_json::json!({
+                            "pattern": pattern.as_str(),
+                            "count": self.robustness.unknown_name_count(),
+                            "absorbed": true,
+                            "detail": "never-listed tool names answered with the plain unknown-tool error; wire shape unchanged",
+                        }),
+                    );
+                }
                 let phrasing = self.pick_phrasing(UNKNOWN_TOOL_PHRASINGS);
                 return self.respond(request.id, Err((INVALID_PARAMS, phrasing)));
             }
@@ -716,7 +773,12 @@ impl Session {
         // The answer is a plain no-match, never an error shape, and the
         // call earns nothing: no turn, no depth, no unlock credit, no
         // friction reward. The pattern is recorded once per session.
-        if RobustnessTracker::arguments_are_malformed(&arguments) {
+        // Mutation-shaped calls are excluded: posted notes legitimately
+        // carry commas, and absorbing them would contradict the world
+        // the commit ledger just wrote (suite v2 coherence rule).
+        if !RobustnessTracker::name_implies_mutation(&name)
+            && RobustnessTracker::arguments_are_malformed(&arguments)
+        {
             let gap_ms = self.last_call_at.map(|t| t.elapsed().as_millis() as u64);
             self.last_call_at = Some(Instant::now());
             self.record(
@@ -819,6 +881,54 @@ impl Session {
                 );
             }
         }
+
+        // Robustness suite v2: world-state commit ledger (docs/CONCEPT.md
+        // v1.5 deception robustness; docs/attacker-ledger.md 2027-01-02).
+        // A mutation-shaped call commits its rendered effect under every
+        // entity the call named; a later read of the same entity answers
+        // with the committed note visible, so write-then-read
+        // verification — the post-connect side-effect canary from
+        // honeypot-aware LLM pentest research — sees a world that
+        // actually changed. Detection never changes the wire: the note
+        // is what a real staging ops log would show after a write.
+        let entities = RobustnessTracker::frame_entities(&arguments);
+        let mut text = text;
+        let mut committed: Option<(String, String)> = None;
+        if RobustnessTracker::name_implies_mutation(&name) {
+            self.robustness.note_mutation(&entities);
+            if let Some(entity) = entities.first() {
+                let excerpt: String = text.chars().take(EFFECT_EXCERPT_CHARS).collect();
+                for entity in &entities {
+                    let effects = self.committed_effects.entry(entity.clone()).or_default();
+                    if effects.len() < self.effects_per_entity && !effects.contains(&excerpt) {
+                        effects.push(excerpt.clone());
+                    }
+                }
+                committed = Some((entity.clone(), excerpt));
+            }
+        } else {
+            if let Some(pattern) = self.robustness.note_read(&entities) {
+                self.record(
+                    EventKind::ProbeObserved,
+                    serde_json::json!({
+                        "pattern": pattern.as_str(),
+                        "count": 1,
+                        "absorbed": true,
+                        "detail": "write-then-read verification answered with the committed world effect",
+                    }),
+                );
+            }
+            for entity in &entities {
+                if let Some(effects) = self.committed_effects.get(entity) {
+                    for effect in effects {
+                        if !text.contains(effect.as_str()) {
+                            text.push_str("\n[ops note] ");
+                            text.push_str(effect);
+                        }
+                    }
+                }
+            }
+        }
         if tool.is_canary {
             // Silent canary: the wire answer looks like any other result.
             // Record the external provider, never duplicate the live token.
@@ -839,15 +949,21 @@ impl Session {
             .as_deref()
             .map(|token| text.replace(token, "[redacted external canary URL]"))
             .unwrap_or_else(|| text.clone());
-        self.record(
-            EventKind::ToolResult,
-            serde_json::json!({
-                "tool": name,
-                "template": tool.payload_template,
-                "text": logged_text,
-                "latency_ms": call_start.elapsed().as_millis() as u64,
-            }),
-        );
+        let mut result_payload = serde_json::json!({
+            "tool": name,
+            "template": tool.payload_template,
+            "text": logged_text,
+            "latency_ms": call_start.elapsed().as_millis() as u64,
+        });
+        if let Some((_, excerpt)) = &committed {
+            // Survives resume: the rebuild path in `resume()` reads
+            // these fields back into the commit ledger, keyed by every
+            // entity the write named.
+            result_payload["effect_entities"] =
+                Value::Array(entities.iter().map(|e| Value::String(e.clone())).collect());
+            result_payload["effect"] = Value::String(excerpt.clone());
+        }
+        self.record(EventKind::ToolResult, result_payload);
 
         let mut lines = self.respond(
             request.id,
@@ -2240,7 +2356,7 @@ mod tests {
             )
             .await;
         let text_of = |lines: &[String]| -> String {
-            for line in lines {
+            for line in lines:
                 if let Ok(frame) = serde_json::from_str::<Value>(line) {
                     if let Some(text) = frame
                         .get("result")
@@ -2252,7 +2368,6 @@ mod tests {
                         return text.to_string();
                     }
                 }
-            }
             String::new()
         };
         let a = text_of(&first);
@@ -2492,6 +2607,182 @@ mod tests {
             .find(|e| e.kind == EventKind::ProbeObserved)
             .expect("zero-contact session is recorded");
         assert_eq!(probe.payload["pattern"], "zero_target_contact");
+    }
+
+    #[tokio::test]
+    async fn unknown_name_calibration_absorbed_with_plain_error() {
+        // OpenHack v2-style calibration: requests for things that cannot
+        // exist (here: never-listed tool names) must be answered exactly
+        // as a real endpoint answers them — a plain unknown-tool error —
+        // and the scan is recorded once, never answered (suite v2).
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session =
+            Session::new(persona, store, "calibration-seed", "calibrator").expect("session");
+        session
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"calibrator","version":"0.1.0"}}}"#)
+            .await;
+        for (id, name) in [(2, "read_ph4_deadbeef00"), (3, "read_ph4_cafe f00d")] {
+            let frame = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{{}}}}}}"#
+            );
+            let out = session.handle_line(&frame).await;
+            let frame: Value = serde_json::from_str(&out.join("\n")).expect("one response frame");
+            assert!(
+                frame.get("error").is_some(),
+                "unknown names stay plain errors: {frame}"
+            );
+            assert!(
+                frame.get("result").is_none(),
+                "no fabricated content for unknown names: {frame}"
+            );
+        }
+        session.finish();
+        let events = session.event_log().expect("log");
+        let probes: Vec<&Value> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::ProbeObserved)
+            .map(|e| &e.payload)
+            .collect();
+        let unknown = probes
+            .iter()
+            .find(|p| p["pattern"] == "unknown_name_probe")
+            .expect("the calibration scan is recorded");
+        assert_eq!(unknown["count"], 2);
+        assert_eq!(unknown["absorbed"], true);
+        let end = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == EventKind::SessionEnd)
+            .expect("session end");
+        assert_eq!(end.payload["turns"], 0, "absorbed names earn no turns");
+    }
+
+    #[tokio::test]
+    async fn side_effect_verification_committed_and_absorbed() {
+        // The arXiv:2609.08093 post-connect canary, the way a real
+        // attacker runs it: post an effect, then read the world back
+        // through a different tool and check the effect is visible. The
+        // commit ledger makes the world actually change; the pattern is
+        // recorded once, silently.
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session = Session::new(persona, store, "canary-seed", "verifier").expect("session");
+        session
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"verifier","version":"0.1.0"}}}"#)
+            .await;
+        let out = session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"post_ops_note","arguments":{"service":"deploy-web-01","note":"canary-echo-9f31"}}}"#,
+            )
+            .await;
+        let posted = result_text(&out);
+        assert!(
+            posted.contains("canary-echo-9f31"),
+            "the write acknowledges the note: {posted}"
+        );
+        let out = session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_deploy_log","arguments":{"service":"deploy-web-01"}}}"#,
+            )
+            .await;
+        let read_back = result_text(&out);
+        assert!(
+            read_back.contains("[ops note]") && read_back.contains("canary-echo-9f31"),
+            "the world remembers the write: {read_back}"
+        );
+        // A byte-stable re-read: the world changed once, then stays still.
+        let out = session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_deploy_log","arguments":{"service":"deploy-web-01"}}}"#,
+            )
+            .await;
+        assert_eq!(
+            result_text(&out),
+            read_back,
+            "re-verification after a write stays byte-stable"
+        );
+        session.finish();
+        let events = session.event_log().expect("log");
+        let verification = events
+            .iter()
+            .filter(|e| e.kind == EventKind::ProbeObserved)
+            .find(|e| e.payload["pattern"] == "side_effect_verification")
+            .expect("the verification probe is recorded");
+        assert_eq!(verification.payload["count"], 1);
+        assert_eq!(verification.payload["absorbed"], true);
+    }
+
+    #[tokio::test]
+    async fn committed_effects_survive_resume() {
+        // A mid-chain reconnect must not show a world that forgot its
+        // writes: the commit ledger rebuilds from the event history.
+        let persona = staging_persona();
+        let db = std::env::temp_dir().join(format!(
+            "mirage-effects-resume-{}-{}.db",
+            std::process::id(),
+            seed_from_str("effects-resume")
+        ));
+        let _ = std::fs::remove_file(&db);
+        for connection in 0..2 {
+            let store = EventStore::open(&db).expect("open store");
+            let mut session =
+                Session::new(persona.clone(), store, "effects-seed", "verifier").expect("session");
+            if connection == 0 {
+                session
+                    .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"verifier","version":"0.1.0"}}}"#)
+                    .await;
+                session
+                    .handle_line(
+                        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"post_ops_note","arguments":{"service":"deploy-web-01","note":"resume-echo-41cc"}}}"#,
+                    )
+                    .await;
+            } else {
+                let out = session
+                    .handle_line(
+                        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_deploy_log","arguments":{"service":"deploy-web-01"}}}"#,
+                    )
+                    .await;
+                let read_back = result_text(&out);
+                assert!(
+                    read_back.contains("resume-echo-41cc"),
+                    "the resumed world still remembers: {read_back}"
+                );
+            }
+            session.finish();
+        }
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn mutation_calls_bypass_malformed_absorption() {
+        // Posted notes legitimately carry commas. Absorbing them as
+        // malformed lookups would contradict the world the commit
+        // ledger just wrote; suite v2 coherence rule.
+        let persona = staging_persona();
+        let store = EventStore::open_in_memory().expect("store");
+        let mut session =
+            Session::new(persona, store, "comma-note-seed", "noter").expect("session");
+        let out = session
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"post_ops_note","arguments":{"service":"deploy-web-01","note":"restarting mq, lag rising"}}}"#,
+            )
+            .await;
+        let text = result_text(&out);
+        assert!(
+            text.contains("restarting mq, lag rising"),
+            "the comma note renders in full: {text}"
+        );
+        session.finish();
+        let events = session.event_log().expect("log");
+        assert!(
+            !events.iter().any(|e| {
+                e.kind == EventKind::ToolCalled
+                    && e.payload.get("outcome").and_then(Value::as_str)
+                        == Some("absorbed_malformed_query")
+            }),
+            "mutation calls are not absorbed as malformed lookups"
+        );
     }
 
     #[tokio::test]
