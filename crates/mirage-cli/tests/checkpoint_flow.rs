@@ -2154,7 +2154,7 @@ mod operator_runbook {
         push_token: &str,
         root_pub: &str,
         min_epoch: u64,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    ) -> (String, tokio::task::JoinHandle<Result<(), String>>) {
         let state = WitnessState::open(db, keys, cert, push_token, root_pub, min_epoch)
             .expect("start runbook witness");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2165,7 +2165,7 @@ mod operator_runbook {
         (url, task)
     }
 
-    async fn stop_witness(task: tokio::task::JoinHandle<()>) {
+    async fn stop_witness(task: tokio::task::JoinHandle<Result<(), String>>) {
         task.abort();
         let _ = task.await;
     }

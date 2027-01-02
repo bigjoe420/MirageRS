@@ -62,7 +62,13 @@ fn fixture() -> &'static (String, [u8; 32], [u8; 32], SignedRootCert) {
     })
 }
 
-async fn start_witness(db_path: &Path) -> (String, Arc<WitnessState>, tokio::task::JoinHandle<()>) {
+async fn start_witness(
+    db_path: &Path,
+) -> (
+    String,
+    Arc<WitnessState>,
+    tokio::task::JoinHandle<Result<(), String>>,
+) {
     let (root_hex, ed, ml, cert) = fixture();
     let keys = OnlineSigningKeys::from_seeds(ed, ml).expect("keys from seeds");
     let state = Arc::new(

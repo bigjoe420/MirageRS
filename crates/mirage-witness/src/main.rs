@@ -2,7 +2,9 @@
 
 use mirage_pq::{OnlineSigningKeys, SignedRootCert};
 use mirage_witness::liveness::config::LivenessConfig;
-use mirage_witness::server::serve_listener;
+use mirage_witness::liveness::monitor::LivenessMonitor;
+use mirage_witness::liveness::store::{Clock, LivenessStore, SystemClock};
+use mirage_witness::server::{serve_listener, serve_liveness_listener};
 use mirage_witness::WitnessState;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -191,6 +193,42 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let liveness = match &cfg.liveness {
+        Some(config) => {
+            let clock = Arc::new(SystemClock::new());
+            let now = match clock.observe() {
+                Ok(now) => now,
+                Err(error) => {
+                    eprintln!("mirage-witness liveness clock failed: {error}");
+                    return ExitCode::from(2);
+                }
+            };
+            let store = match LivenessStore::open(&config.db_path, &config.allowlist, now) {
+                Ok(store) => store,
+                Err(error) => {
+                    eprintln!("mirage-witness liveness startup failed: {error}");
+                    return ExitCode::from(2);
+                }
+            };
+            let read_token = match std::env::var("MIRAGE_WITNESS_LIVENESS_READ_TOKEN") {
+                Ok(token) => token,
+                Err(_) => {
+                    eprintln!("mirage-witness liveness read token is unavailable");
+                    return ExitCode::from(2);
+                }
+            };
+            let monitor =
+                match LivenessMonitor::open(store, config.allowlist.clone(), &read_token, clock) {
+                    Ok(monitor) => Arc::new(monitor),
+                    Err(error) => {
+                        eprintln!("mirage-witness liveness monitor startup failed: {error}");
+                        return ExitCode::from(2);
+                    }
+                };
+            Some((config.listen, monitor))
+        }
+        None => None,
+    };
     let listener = match tokio::net::TcpListener::bind(cfg.listen).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -198,12 +236,60 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let liveness_listener = match liveness.as_ref() {
+        Some((address, _)) => match tokio::net::TcpListener::bind(address).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                drop(listener);
+                eprintln!("mirage-witness liveness bind failed: {error}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
     eprintln!(
         "mirage-witness listening on http://{}/v1/checkpoints",
         cfg.listen
     );
-    serve_listener(listener, state).await;
-    ExitCode::SUCCESS
+    match (liveness_listener, liveness) {
+        (Some(liveness_listener), Some((address, monitor))) => {
+            eprintln!("mirage-witness liveness listening on http://{address}/v1/liveness");
+            let mut ledger_task = tokio::spawn(serve_listener(listener, state));
+            let mut liveness_task = tokio::spawn(serve_liveness_listener(
+                liveness_listener,
+                Arc::clone(&monitor),
+            ));
+            let mut evaluator_task = tokio::spawn(Arc::clone(&monitor).run_evaluator());
+            let result = tokio::select! {
+                result = &mut ledger_task => result.map_err(|error| error.to_string()).and_then(|result| result),
+                result = &mut liveness_task => result.map_err(|error| error.to_string()).and_then(|result| result),
+                result = &mut evaluator_task => result.map_err(|error| error.to_string()),
+            };
+            ledger_task.abort();
+            liveness_task.abort();
+            evaluator_task.abort();
+            if let Err(error) = result {
+                eprintln!("mirage-witness server task failed: {error}");
+                return ExitCode::from(1);
+            }
+            eprintln!("mirage-witness server task exited unexpectedly");
+            ExitCode::from(1)
+        }
+        (None, None) => match serve_listener(listener, state).await {
+            Ok(()) => {
+                eprintln!("mirage-witness listener exited unexpectedly");
+                ExitCode::from(1)
+            }
+            Err(error) => {
+                eprintln!("mirage-witness listener failed: {error}");
+                ExitCode::from(1)
+            }
+        },
+        _ => {
+            eprintln!("mirage-witness listener startup mismatch");
+            ExitCode::from(1)
+        }
+    }
 }
 
 #[cfg(test)]
