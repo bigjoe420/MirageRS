@@ -15,7 +15,7 @@ use mirage_llm::LlmConfig;
 use mirage_server::checkpoint::{
     run_checkpoint_scheduler, run_checkpoint_scheduler_observed, CheckpointConfig,
 };
-use mirage_server::liveness::CheckpointHealth;
+use mirage_server::liveness::{run_heartbeat_sender, CheckpointHealth};
 use mirage_server::session::Session;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -296,19 +296,27 @@ async fn run_http(
         return ExitCode::from(2);
     }
     let db_path = db_path();
+    let mut heartbeat_task = None;
     let _checkpoint_task = checkpoint_cfg.map(|cfg| {
-        if cfg.liveness.is_some() {
+        if let Some(liveness) = cfg.liveness.clone() {
             let health = Arc::new(CheckpointHealth::new(cfg.interval_secs));
-            tokio::spawn(run_checkpoint_scheduler_observed(
+            let checkpoint_task = tokio::spawn(run_checkpoint_scheduler_observed(
                 cfg,
                 db_path.clone(),
                 limits,
+                Arc::clone(&health),
+            ));
+            heartbeat_task = Some(tokio::spawn(run_heartbeat_sender(
+                liveness,
+                db_path.clone(),
                 health,
-            ))
+            )));
+            checkpoint_task
         } else {
             tokio::spawn(run_checkpoint_scheduler(cfg, db_path.clone(), limits))
         }
     });
+    let _heartbeat_task = heartbeat_task;
     let factory: mirage_server::http::StoreFactory = Arc::new(move || {
         EventStore::open_with_limits(&db_path, limits)
             .map_err(|e| format!("cannot open the event log: {e}"))
