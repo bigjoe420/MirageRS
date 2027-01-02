@@ -20,6 +20,12 @@ def main() -> int:
         "ARTEX_DB_USER": "artex_" + secrets.token_hex(16),
         "ARTEX_DB_PASSWORD": secrets.token_hex(32),
         "ARTEX_ADMIN_PASSWORD": secrets.token_hex(32),
+        # research/pojun override (docs/attacker-ledger.md row 2). Same
+        # file, same refusal to overwrite: existing labs gain no new
+        # keys, so add these to scratch/lab/lab.env by hand there.
+        "POJUN_DB_USER": "pojun_" + secrets.token_hex(16),
+        "POJUN_DB_PASSWORD": secrets.token_hex(32),
+        "POJUN_ADMIN_PASSWORD": secrets.token_hex(32),
     }
     content = "".join(f"{name}={value}\n" for name, value in values.items())
     try:
