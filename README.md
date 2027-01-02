@@ -130,6 +130,135 @@ audits return nonzero and never print PASS. Exact residual limits remain:
   confidentiality on Windows mounts. SLH-DSA signing never runs on decoy
   request threads and online witness signing uses Ed25519 plus ML-DSA-65.
 
+### Checkpoint liveness monitoring
+
+Checkpoint liveness is opt-in, **HTTP-only**, and unavailable on stdio. It answers
+whether checkpoint heartbeats are still arriving; it does not prove that a decoy
+is unmodified or that its events are authentic. Enable it explicitly with
+`MIRAGE_WITNESS_LIVENESS_ENABLED=1` on both an HTTP decoy and its witness after
+checkpoint push is configured. The checkpoint interval remains `5..=86400`
+seconds. An enabled liveness configuration with checkpoints unset or `0` fails
+before the checkpoint-disabled early return.
+
+The witness liveness endpoint uses a **separate listener**, normally
+`127.0.0.1:9788`, and a **separate SQLite database**, never the witness ledger
+listener or ledger database. Heartbeat traffic therefore leaves ledger bytes,
+its chain, and checkpoints unchanged. Each store has its own heartbeat token;
+the witness allowlist contains only its SHA-256 digest. The external poller has
+a separate read token. Startup rejects duplicate heartbeat digests and all
+heartbeat/read/push **cross-role credential collisions**, including retired
+entries, without echoing secret material. The allowlist has 1 to 64 total
+entries, including retired entries, and requires at least one active entry.
+
+Liveness exposes **two independent health axes**:
+
+| Axis | Values and meaning |
+| --- | --- |
+| Communication | `awaiting_first`: no receipt yet, inside the initial deadline; `never_seen`: initial deadline expired; `healthy`: a current receipt committed; `late`: a live episode or restart grace deadline expired; `unverified`: restart or clock anomaly prevents trustworthy continuation but its deadline has not expired. |
+| Integrity | `ok`: no failing or latched halt; `failing`: a committed checkpoint failure; `halted_latched`: a durable halt requiring reviewed local clearance. |
+
+`retired` is a separate boolean, not a communication or integrity state. Retired
+entries remain visible but their states, latched or pending halts, pending
+failures, and persistence faults do not affect aggregate health. Removing an
+entry removes it from served status and CLI evaluation; the CLI cannot detect
+that removal. A store is healthy only when it is active, communication is
+`healthy`, integrity is `ok`, and no per-store pending signal or persistence
+fault exists. Communication may be `healthy` while integrity is
+`halted_latched`, so overall health still fails. Clearing that latch requires
+the local `clear-liveness-halt --reviewed` procedure in the runbook.
+
+The decoy reports `failing` immediately before its first successful checkpoint
+cycle. Snapshot failures, witness errors, checkpoint-task exit or panic, and a
+cycle age reaching `checkpoint_interval_secs + 30` seconds also produce
+`failing`, including at an 86400-second checkpoint interval. A process-local
+halt is sticky over every later event. Halt, task exit, first success, and every
+later recovery into `ok` trigger an urgent send attempt even with a 300-second
+periodic interval; missed ticks coalesce rather than forming a backlog. The
+sender reads store identity through **read-only** SQLite in `mirage-core`,
+creates or migrates nothing, and retains the **cached store identity** so a
+later database fault cannot suppress halt reporting.
+
+The witness registers per-store pending halt and pending failure reports
+**before worker acquisition**. A failed accepted write latches a per-store
+persistence fault. Another store's success cannot clear it; only a current
+same-store commit at least as new as the fault, with every pending halt
+committed, clears it. An older in-flight commit cannot clear a newer pending
+failure, and a rejected `failing` report remains visibly non-healthy.
+committed-arrival ordering prevents stale writes from moving receipt,
+communication, integrity, or episode anchors backward while still permitting a
+stale halt to latch. Equal arrivals are idempotent. Uncommitted runtime signals
+are not durable evidence: witness restart loses process-local pending halts, pending failures, and persistence faults. Durable halt latches survive both
+decoy and witness restarts until local reviewed clearance.
+
+Running deadlines use per-store monotonic anchors rather than wall-clock
+comparisons. At startup, each persisted **startup remainder** is clamped to
+`0..=late_after_secs`, so overdue state expires immediately and a backward wall
+step grants at most one late window. The evaluator uses a copied-anchor
+interface and returns only newly-`unverified` store IDs before the monitor
+sets their monotonic exit deadlines. Evaluation runs once per second through
+non-overlapping `spawn_blocking` passes. Future persisted timestamps or
+wall/monotonic divergence greater than 5 seconds degrade only `healthy` stores;
+they never upgrade `late` or `never_seen`. `evaluator_age_secs` is computed from
+the witness monotonic clock and external health fails when it exceeds 15
+seconds; exactly 15 seconds is still fresh. Tests include a **three-thread**
+lock-order regression and require the sole nested order to be store lock, then runtime lock, briefly. Authentication takes only the runtime lock, and no
+runtime lock spans SQLite, file, network, or other blocking I/O.
+
+Configuration and wire bounds are fail-closed:
+
+- The decoy send interval and allowlist `expected_send_interval_secs` are in
+  `5..=300` seconds and must match. `late_after_secs` is in `15..=86400` seconds
+  and must satisfy `late_after_secs >= 3 * expected_send_interval_secs`.
+- The witness accepts at most 64 configured stores and 256-byte heartbeat bodies. Status responses are capped at 64 KiB. Each configured store retains
+  at most 100 transitions. The external client has 2-second connect and 5-second
+  total timeouts, rejects malformed or incomplete responses, and follows no
+  redirects or ambient proxies.
+- The ledger listener now permits at most **64 ledger connections** with
+  **eight ledger workers**. Liveness independently permits 16 liveness connections and two liveness workers. Each connection has a 10-second
+  timeout. Anyone reaching the liveness port can occupy its slots until
+  timeout; excess connections may be dropped or closed. Admitted authenticated
+  requests that find both workers occupied receive HTTP 503. Unauthenticated
+  requests are rejected before worker acquisition.
+- Transient accept errors, including `PermissionDenied`, retry with capped
+  exponential delays of 50 ms, 100 ms, 200 ms, 400 ms, 800 ms, then 1 s. Success
+  resets the sequence. **32 consecutive** failures are fatal, as are
+  `InvalidInput`, `AddrNotAvailable`, and accept-task exit or panic; sibling
+  tasks shut down and the witness exits nonzero.
+
+Use separate protected tunnels for checkpoint and liveness loopback ports. The
+`check-liveness` CLI permits plain HTTP only to literal loopback IP addresses;
+non-loopback polling requires HTTPS. Its `reqwest` client uses `rustls-tls` with
+**bundled public WebPKI roots**. Private and self-signed certificate authorities are not trusted automatically and require separately designed CA
+support; there is no insecure certificate-bypass option.
+
+Run the external poller on **another physical host** through the protected
+network path. A nonzero exit is a monitoring signal only: `check-liveness`
+**does not deliver notifications**. An existing cron, Task Scheduler, or
+monitoring system must invoke it and act on the result. The following are
+disabled examples only; this repository does not install or enable either one:
+
+```bash
+# Disabled cron example; remove the leading '# ' only under a separate approved change:
+# * * * * * /opt/miragers/mirage-cli check-liveness --witness-url https://witness.example/v1/liveness --read-token-file /secure/liveness-read-token
+# Disabled Windows Task Scheduler example; do not run without separate approval:
+# schtasks /Create /TN MirageRS-Liveness /SC MINUTE /TR "C:\MirageRS\check-liveness.cmd"
+```
+
+No maintenance suppression exists in v1. Planned maintenance produces
+ordinary `late` and non-healthy output. An expired or otherwise invalid certificate still stops witness restart and therefore also stops witness-native
+monitoring. Liveness failures never block or change decoy MCP calls.
+
+Residual limits remain explicit: a heartbeat-token holder can forge liveness;
+post-compromise fabrication, push-token compromise and ledger-tip poisoning,
+the unwitnessed tail, and witness-host compromise remain outside its
+protection. It does not detect outages shorter than `late_after_secs`, has no
+built-in notification delivery, and detects neither witness-process nor
+witness-host death without an external poller. An unreceived or uncommitted halt
+report is not durably latched. Restart discards uncommitted runtime signals.
+The liveness port remains susceptible to connection-slot exhaustion. Removed
+allowlist entries are undetectable by the CLI, and private/self-signed CAs are
+not automatically trusted.
+
 Operator workflow:
 
 The complete lifecycle procedure is in the
