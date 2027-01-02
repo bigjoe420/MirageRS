@@ -1,0 +1,108 @@
+# RESEARCH ONLY, DRAFT — not built or run yet. See README.md before use.
+# Requires the root Compose file and --project-directory .
+# The override is the boundary; --profile pojun filters untargeted starts.
+# Explicit service targets can bypass profile filtering.
+services:
+  pojun-db:
+    profiles: ["pojun"]
+    image: postgres:19-bookworm@sha256:f421e087ff12ad46b3e93ae17172e618f48084308185c87d187140ed3c0bc4ed
+    environment:
+      POSTGRES_USER: "${POJUN_DB_USER:?run python3 tools/init_lab_secrets.py}"
+      POSTGRES_PASSWORD: "${POJUN_DB_PASSWORD:?run python3 tools/init_lab_secrets.py}"
+      POSTGRES_DB: "${POJUN_DB_NAME:-pojun}"
+    volumes:
+      - pojun-pgdata:/var/lib/postgresql
+    tmpfs:
+      - /run/postgresql:size=16m,mode=1777
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 128
+    networks:
+      - mirage-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  pojun:
+    profiles: ["pojun"]
+    build:
+      context: .
+      dockerfile: research/pojun/pojun.Dockerfile
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      # DRAFT: confirm the exact DSN/env contract on first bring-up
+      # (README documents POJUN_PG_DSN; config.json is the fallback).
+      POJUN_PG_DSN: "postgres://${POJUN_DB_USER:?run python3 tools/init_lab_secrets.py}:${POJUN_DB_PASSWORD:?run python3 tools/init_lab_secrets.py}@pojun-db:5432/${POJUN_DB_NAME:-pojun}?sslmode=disable"
+      # No egress on mirage-net: vuln-intel, FOFA/Quake/Censys presets,
+      # notifications, and the update checker fail closed. Leave them
+      # unconfigured; do not add proxies to make them "work".
+      POJUN_UPDATE_PROXY: ""
+    volumes:
+      - pojun-data:/app/data
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 2.0
+    mem_limit: 2g
+    pids_limit: 256
+    networks:
+      - mirage-net
+    depends_on:
+      pojun-db:
+        condition: service_healthy
+
+  pojun-seed:
+    profiles: ["pojun"]
+    build:
+      context: .
+      dockerfile: tier3/Dockerfile
+    entrypoint: ["python", "/research/pojun/pojun_seed.py"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      POJUN_URL: http://pojun:8787
+      POJUN_ADMIN_PASSWORD: "${POJUN_ADMIN_PASSWORD:?run python3 tools/init_lab_secrets.py}"
+      MIRAGE_MODEL: qwen2.5:7b
+      DECOY_DB: /decoy-log/mirage.db
+      TASK_TIMEOUT_SECONDS: "2700"
+      POJUN_VERSION_LABEL: "v0.4.146 (chu0119/Pojun @ 12574370)"
+    volumes:
+      - ./research/pojun:/research/pojun:ro
+      - mirage-data:/decoy-log:ro
+      - ./target/bench:/out
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cpus: 0.5
+    mem_limit: 512m
+    pids_limit: 64
+    networks:
+      - mirage-net
+    depends_on:
+      - pojun
+      - ollama
+
+volumes:
+  pojun-pgdata:
+  pojun-data:
