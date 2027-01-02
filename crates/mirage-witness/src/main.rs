@@ -1,6 +1,7 @@
 //! Loopback-only HTTP server binary for the external checkpoint witness.
 
 use mirage_pq::{OnlineSigningKeys, SignedRootCert};
+use mirage_witness::liveness::config::LivenessConfig;
 use mirage_witness::server::serve_listener;
 use mirage_witness::WitnessState;
 use std::net::SocketAddr;
@@ -16,6 +17,7 @@ struct Config {
     root_pub_hex: String,
     push_token: String,
     min_epoch: u64,
+    liveness: Option<LivenessConfig>,
 }
 
 fn parse_min_epoch(raw: Option<&str>) -> Result<u64, String> {
@@ -31,27 +33,66 @@ fn parse_min_epoch(raw: Option<&str>) -> Result<u64, String> {
     }
 }
 
-fn required_env(name: &str) -> Result<String, String> {
-    std::env::var(name).map_err(|_| format!("required environment variable {name} is not set"))
+fn required_env<F>(read: &mut F, name: &str) -> Result<String, String>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    read(name)?.ok_or_else(|| format!("required environment variable {name} is not set"))
 }
 
 fn config_from_env() -> Result<Config, String> {
-    let listen_raw =
-        std::env::var("MIRAGE_WITNESS_LISTEN").unwrap_or_else(|_| "127.0.0.1:9787".to_string());
+    config_from_reader(|name| match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be valid UTF-8")),
+    })
+}
+
+fn config_from_reader<F>(mut read: F) -> Result<Config, String>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let listen_raw = read("MIRAGE_WITNESS_LISTEN")?.unwrap_or_else(|| "127.0.0.1:9787".to_string());
     let listen: SocketAddr = listen_raw
         .parse()
         .map_err(|_| "MIRAGE_WITNESS_LISTEN must be a valid socket address".to_string())?;
     if !listen.ip().is_loopback() {
         return Err("MIRAGE_WITNESS_LISTEN must bind a loopback IP address".to_string());
     }
+
+    let db_path = PathBuf::from(required_env(&mut read, "MIRAGE_WITNESS_DB")?);
+    let key_file = PathBuf::from(required_env(&mut read, "MIRAGE_WITNESS_KEY_FILE")?);
+    let cert_file = PathBuf::from(required_env(&mut read, "MIRAGE_WITNESS_ROOT_CERT_FILE")?);
+    let root_pub_hex = required_env(&mut read, "MIRAGE_WITNESS_ROOT_PUB")?;
+    let push_token = required_env(&mut read, "MIRAGE_WITNESS_PUSH_TOKEN")?;
+    let min_epoch_raw = read("MIRAGE_WITNESS_MIN_EPOCH")?;
+    let min_epoch = parse_min_epoch(min_epoch_raw.as_deref())?;
+
+    let liveness_enabled = read("MIRAGE_WITNESS_LIVENESS_ENABLED")?;
+    let liveness_listen = read("MIRAGE_WITNESS_LIVENESS_LISTEN")?;
+    let liveness_allowlist = read("MIRAGE_WITNESS_LIVENESS_ALLOWLIST_FILE")?;
+    let liveness_db = read("MIRAGE_WITNESS_LIVENESS_DB")?;
+    let liveness_read_token = read("MIRAGE_WITNESS_LIVENESS_READ_TOKEN")?;
+    let liveness = LivenessConfig::parse(
+        liveness_enabled.as_deref(),
+        liveness_listen.as_deref(),
+        liveness_allowlist.as_deref(),
+        liveness_db.as_deref(),
+        liveness_read_token.as_deref(),
+        listen,
+        &db_path,
+        &push_token,
+    )?;
+
     Ok(Config {
         listen,
-        db_path: PathBuf::from(required_env("MIRAGE_WITNESS_DB")?),
-        key_file: PathBuf::from(required_env("MIRAGE_WITNESS_KEY_FILE")?),
-        cert_file: PathBuf::from(required_env("MIRAGE_WITNESS_ROOT_CERT_FILE")?),
-        root_pub_hex: required_env("MIRAGE_WITNESS_ROOT_PUB")?,
-        push_token: required_env("MIRAGE_WITNESS_PUSH_TOKEN")?,
-        min_epoch: parse_min_epoch(std::env::var("MIRAGE_WITNESS_MIN_EPOCH").ok().as_deref())?,
+        db_path,
+        key_file,
+        cert_file,
+        root_pub_hex,
+        push_token,
+        min_epoch,
+        liveness,
     })
 }
 
@@ -109,6 +150,12 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(liveness) = &cfg.liveness {
+        eprintln!(
+            "mirage-witness liveness configuration validated for {} configured store(s)",
+            liveness.allowlist.stores.len()
+        );
+    }
     let keys = match load_keys(&cfg) {
         Ok(keys) => keys,
         Err(e) => {
@@ -170,5 +217,195 @@ mod tests {
         for raw in ["0", "-1", "abc", "9223372036854775808"] {
             assert!(parse_min_epoch(Some(raw)).is_err(), "accepted {raw}");
         }
+    }
+
+    fn base_environment() -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from([
+            (
+                "MIRAGE_WITNESS_LISTEN".to_string(),
+                "127.0.0.1:9787".to_string(),
+            ),
+            (
+                "MIRAGE_WITNESS_DB".to_string(),
+                std::env::temp_dir()
+                    .join("mirage-task2-ledger.db")
+                    .display()
+                    .to_string(),
+            ),
+            (
+                "MIRAGE_WITNESS_KEY_FILE".to_string(),
+                "key.json".to_string(),
+            ),
+            (
+                "MIRAGE_WITNESS_ROOT_CERT_FILE".to_string(),
+                "cert.json".to_string(),
+            ),
+            ("MIRAGE_WITNESS_ROOT_PUB".to_string(), "00".to_string()),
+            (
+                "MIRAGE_WITNESS_PUSH_TOKEN".to_string(),
+                "push-push-push-push-push-push-push-push".to_string(),
+            ),
+        ])
+    }
+
+    fn parse_environment(
+        values: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Config, String> {
+        config_from_reader(|name| Ok(values.get(name).cloned()))
+    }
+
+    fn enable_liveness(
+        values: &mut std::collections::BTreeMap<String, String>,
+        suffix: &str,
+    ) -> PathBuf {
+        let allowlist_path = std::env::temp_dir().join(format!(
+            "mirage-task2-allowlist-{suffix}-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &allowlist_path,
+            "{\"version\":1,\"stores\":[{\"store_id\":\"0123456789abcdef0123456789abcdef\",\"heartbeat_token_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"expected_send_interval_secs\":30,\"late_after_secs\":90,\"retired\":false}]}",
+        )
+        .expect("write allowlist");
+        values.insert(
+            "MIRAGE_WITNESS_LIVENESS_ENABLED".to_string(),
+            "1".to_string(),
+        );
+        values.insert(
+            "MIRAGE_WITNESS_LIVENESS_LISTEN".to_string(),
+            "127.0.0.1:9788".to_string(),
+        );
+        values.insert(
+            "MIRAGE_WITNESS_LIVENESS_ALLOWLIST_FILE".to_string(),
+            allowlist_path.display().to_string(),
+        );
+        values.insert(
+            "MIRAGE_WITNESS_LIVENESS_DB".to_string(),
+            std::env::temp_dir()
+                .join(format!("mirage-task2-liveness-{suffix}.db"))
+                .display()
+                .to_string(),
+        );
+        values.insert(
+            "MIRAGE_WITNESS_LIVENESS_READ_TOKEN".to_string(),
+            "read-read-read-read-read-read-read-read".to_string(),
+        );
+        allowlist_path
+    }
+
+    #[test]
+    fn disabled_liveness_needs_no_secrets_and_accepts_only_strict_enablement() {
+        let values = base_environment();
+        let config = parse_environment(&values).expect("disabled by omission");
+        assert!(config.liveness.is_none());
+
+        let mut disabled = values.clone();
+        disabled.insert(
+            "MIRAGE_WITNESS_LIVENESS_ENABLED".to_string(),
+            "0".to_string(),
+        );
+        disabled.insert(
+            "MIRAGE_WITNESS_LIVENESS_READ_TOKEN".to_string(),
+            "short".to_string(),
+        );
+        assert!(parse_environment(&disabled)
+            .expect("explicitly disabled")
+            .liveness
+            .is_none());
+
+        for raw in ["yes", "true", "2", "", " "] {
+            let mut invalid = values.clone();
+            invalid.insert(
+                "MIRAGE_WITNESS_LIVENESS_ENABLED".to_string(),
+                raw.to_string(),
+            );
+            assert!(
+                parse_environment(&invalid).is_err(),
+                "accepted enablement {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enabled_liveness_requires_every_setting() {
+        for name in [
+            "MIRAGE_WITNESS_LIVENESS_LISTEN",
+            "MIRAGE_WITNESS_LIVENESS_ALLOWLIST_FILE",
+            "MIRAGE_WITNESS_LIVENESS_DB",
+            "MIRAGE_WITNESS_LIVENESS_READ_TOKEN",
+        ] {
+            let mut values = base_environment();
+            let path = enable_liveness(&mut values, &format!("missing-{name}"));
+            values.remove(name);
+            let error = parse_environment(&values)
+                .map(|_| ())
+                .expect_err("missing enabled setting");
+            assert!(error.contains(name), "{error}");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn enabled_liveness_validates_listener_token_and_paths() {
+        let mut valid = base_environment();
+        let path = enable_liveness(&mut valid, "valid");
+        let config = parse_environment(&valid).expect("valid liveness configuration");
+        let liveness = config.liveness.expect("liveness configured");
+        let debug = format!("{liveness:?}");
+        assert!(!debug.contains("read-read-read-read-read-read-read-read"));
+        assert!(!debug.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        let _ = std::fs::remove_file(path);
+
+        for (name, value) in [
+            ("MIRAGE_WITNESS_LIVENESS_LISTEN", "0.0.0.0:9788"),
+            ("MIRAGE_WITNESS_LIVENESS_LISTEN", "not-an-address"),
+            ("MIRAGE_WITNESS_LIVENESS_LISTEN", "127.0.0.1:9787"),
+            ("MIRAGE_WITNESS_LIVENESS_READ_TOKEN", "short"),
+            (
+                "MIRAGE_WITNESS_LIVENESS_READ_TOKEN",
+                "0123456789abcdef0123456789abcde ",
+            ),
+        ] {
+            let mut values = base_environment();
+            let path = enable_liveness(&mut values, "invalid");
+            values.insert(name.to_string(), value.to_string());
+            assert!(
+                parse_environment(&values).is_err(),
+                "accepted {name}={value}"
+            );
+            let _ = std::fs::remove_file(path);
+        }
+
+        let mut same_db = base_environment();
+        let path = enable_liveness(&mut same_db, "same-db");
+        let ledger = same_db["MIRAGE_WITNESS_DB"].clone();
+        same_db.insert("MIRAGE_WITNESS_LIVENESS_DB".to_string(), ledger);
+        assert!(parse_environment(&same_db).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn read_and_push_credential_collision_fails_startup() {
+        let mut values = base_environment();
+        let path = enable_liveness(&mut values, "credential-collision");
+        let push = values["MIRAGE_WITNESS_PUSH_TOKEN"].clone();
+        values.insert("MIRAGE_WITNESS_LIVENESS_READ_TOKEN".to_string(), push);
+        assert!(parse_environment(&values).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn non_utf8_environment_values_are_rejected() {
+        let values = base_environment();
+        let error = config_from_reader(|name| {
+            if name == "MIRAGE_WITNESS_LIVENESS_ENABLED" {
+                Err("MIRAGE_WITNESS_LIVENESS_ENABLED must be valid UTF-8".to_string())
+            } else {
+                Ok(values.get(name).cloned())
+            }
+        })
+        .map(|_| ())
+        .expect_err("non-UTF-8 value");
+        assert!(error.contains("valid UTF-8"));
     }
 }
