@@ -221,7 +221,7 @@ pub(crate) async fn run_with_bypass(
                 let _ = write_simple(
                     &mut write_half,
                     503,
-                    [("Connection".to_string(), "close".to_string())],
+                    &[("Connection".to_string(), "close".to_string())],
                     &json_body("server connection limit reached; retry later"),
                 )
                 .await;
@@ -460,7 +460,7 @@ async fn handle_connection(stream: TcpStream, server: Arc<HttpServer>) -> Result
                     write_simple(
                         &mut write_half,
                         status,
-                        [("Connection".to_string(), "close".to_string())],
+                        &[("Connection".to_string(), "close".to_string())],
                         &json_body(&message),
                     )
                     .await?;
@@ -470,7 +470,7 @@ async fn handle_connection(stream: TcpStream, server: Arc<HttpServer>) -> Result
                     write_simple(
                         &mut write_half,
                         408,
-                        [("Connection".to_string(), "close".to_string())],
+                        &[("Connection".to_string(), "close".to_string())],
                         &json_body("request was not received within the read timeout"),
                     )
                     .await?;
@@ -481,7 +481,7 @@ async fn handle_connection(stream: TcpStream, server: Arc<HttpServer>) -> Result
             write_simple(
                 &mut write_half,
                 status,
-                [("Connection".to_string(), "close".to_string())],
+                &[("Connection".to_string(), "close".to_string())],
                 &json_body(message),
             )
             .await?;
@@ -500,7 +500,7 @@ async fn handle_connection(stream: TcpStream, server: Arc<HttpServer>) -> Result
                         write_simple(
                             &mut write_half,
                             408,
-                            [("Connection".to_string(), "close".to_string())],
+                            &[("Connection".to_string(), "close".to_string())],
                             &json_body("request exceeded the processing timeout"),
                         )
                         .await?;
@@ -514,7 +514,7 @@ async fn handle_connection(stream: TcpStream, server: Arc<HttpServer>) -> Result
                 write_simple(
                     &mut write_half,
                     405,
-                    [("Allow".to_string(), "GET, POST, DELETE".to_string())],
+                    &[("Allow".to_string(), "GET, POST, DELETE".to_string())],
                     &json_body("this endpoint accepts GET, POST, and DELETE only"),
                 )
                 .await?;
@@ -794,7 +794,10 @@ async fn handle_post(
                 return write_simple(
                     writer,
                     426,
-                    [("MCP-Protocol-Version".to_string(), SUPPORTED_PROTOCOL.to_string())],
+                    &[(
+                        "MCP-Protocol-Version".to_string(),
+                        SUPPORTED_PROTOCOL.to_string(),
+                    )],
                     &json_body("unsupported protocol version"),
                 )
                 .await
@@ -978,7 +981,7 @@ async fn handle_get(
         return write_simple(
             writer,
             405,
-            [("Allow".to_string(), "GET, POST, DELETE".to_string())],
+            &[("Allow".to_string(), "GET, POST, DELETE".to_string())],
             &json_body("GET requires Accept: text/event-stream"),
         )
         .await
