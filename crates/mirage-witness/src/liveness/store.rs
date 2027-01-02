@@ -5,7 +5,9 @@ use mirage_core::liveness::{
     CheckpointLivenessStatus, CommunicationState, IntegrityState, LivenessStoreStatus,
     CLOCK_DIVERGENCE_LIMIT_SECS, MAX_TRANSITIONS_PER_STORE,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -256,6 +258,37 @@ fn enter_healthy(row: &mut StoredRow, now_unix: i64) {
 }
 
 impl LivenessStore {
+    /// Open an existing liveness database for a reviewed local halt clear.
+    /// This never creates a database, runs migrations/reconciliation, or adds stores.
+    pub fn open_for_local_clear(path: &Path) -> Result<Self, String> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|_| "could not open an existing liveness database read/write".to_string())?;
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+                 AND name IN ('liveness_current', 'liveness_transitions')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| "could not verify the liveness database schema".to_string())?;
+        if table_count != 2 {
+            return Err("database does not contain the liveness schema".to_string());
+        }
+        conn.prepare(
+            "SELECT store_id, communication, integrity, awaiting_first_since_unix,
+                    unverified_since_unix, last_receipt_unix, last_transition_unix,
+                    episode_count, episode_started_unix, episode_ended_unix, halt_latched
+             FROM liveness_current LIMIT 0",
+        )
+        .map_err(|_| "liveness current-row schema is invalid".to_string())?;
+        conn.prepare(
+            "SELECT id, store_id, occurred_at_unix, communication, integrity, reason
+             FROM liveness_transitions LIMIT 0",
+        )
+        .map_err(|_| "liveness transition schema is invalid".to_string())?;
+        Ok(Self { conn })
+    }
+
     pub fn open(path: &Path, allowlist: &Allowlist, now: Observation) -> Result<Self, String> {
         let conn =
             Connection::open(path).map_err(|error| format!("open liveness database: {error}"))?;

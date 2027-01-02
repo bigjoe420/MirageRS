@@ -14,6 +14,7 @@ crossterm.workspace = true
 mirage-core.workspace = true
 mirage-pq.workspace = true
 mirage-server = { path = "../mirage-server" }
+mirage-witness = { path = "../mirage-witness" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,5 +25,4 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Stor
 
 [dev-dependencies]
 rusqlite.workspace = true
-mirage-witness = { path = "../mirage-witness" }
 mirage-pq.workspace = true
