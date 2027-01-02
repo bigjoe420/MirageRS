@@ -52,7 +52,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
 use crate::{canonical_bytes, Event, EventKind, SCHEMA_VERSION};
@@ -189,6 +189,19 @@ CREATE TABLE IF NOT EXISTS store_identity (
 INSERT OR IGNORE INTO store_identity (singleton, store_id)
 VALUES (1, lower(hex(randomblob(16))));
 ";
+
+/// Read a store identity without creating a database, changing its schema, or
+/// running migrations. Callers validate the returned identity before caching it.
+pub fn read_store_identity_read_only(path: &Path) -> Result<String, StoreError> {
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sqlite_err)?;
+    conn.query_row(
+        "SELECT store_id FROM store_identity WHERE singleton = 1",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .map_err(sqlite_err)
+}
 
 /// Append-only event log backed by SQLite.
 pub struct EventStore {
@@ -793,6 +806,44 @@ fn sqlite_write_err(error: rusqlite::Error, limit_bytes: u64) -> StoreError {
 mod tests {
     use super::*;
     use crate::EventKind;
+
+    #[test]
+    fn read_store_identity_read_only_missing_path_does_not_create_file() {
+        let path = std::env::temp_dir().join(format!(
+            "mirage-store-identity-read-only-missing-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(read_store_identity_read_only(&path).is_err());
+        assert!(
+            !path.exists(),
+            "read-only identity lookup created a database"
+        );
+    }
+
+    #[test]
+    fn read_store_identity_read_only_returns_identity_without_writes_or_migration() {
+        let path = std::env::temp_dir().join(format!(
+            "mirage-store-identity-read-only-existing-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = EventStore::open(&path).expect("create store");
+        let identity = store.store_identity().expect("identity");
+        drop(store);
+        let before = std::fs::read(&path).expect("database bytes before read");
+
+        let read = read_store_identity_read_only(&path).expect("read-only identity");
+
+        assert_eq!(read, identity);
+        let after = std::fs::read(&path).expect("database bytes after read");
+        assert_eq!(
+            after, before,
+            "read-only identity lookup changed the database"
+        );
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn store_identity_is_created_and_stable_across_reopen_and_writes() {
