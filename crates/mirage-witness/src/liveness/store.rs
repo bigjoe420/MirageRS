@@ -1154,6 +1154,151 @@ mod tests {
     }
 
     #[test]
+    fn durable_halt_survives_ok_and_witness_restart_until_local_clear() {
+        let (path, mut store) = open_store("durable-halt-restart");
+        store
+            .accept(
+                &policy(ID, false),
+                CheckpointLivenessStatus::Halted,
+                observation(1_800_000_001, 1),
+                ArrivalClass::Current,
+            )
+            .expect("halt");
+        store
+            .accept(
+                &policy(ID, false),
+                CheckpointLivenessStatus::Ok,
+                observation(1_800_000_002, 2),
+                ArrivalClass::Current,
+            )
+            .expect("decoy restart ok cannot clear halt");
+        drop(store);
+
+        let mut store = LivenessStore::open(&path, &allowlist(), observation(1_800_000_003, 3))
+            .expect("witness restart");
+        store
+            .reconcile_restart(&allowlist(), observation(1_800_000_003, 3))
+            .expect("restart reconciliation");
+        let halted = store.snapshot(&allowlist()).expect("halted snapshot");
+        let halted = halted
+            .iter()
+            .find(|row| row.store_id == ID)
+            .expect("active");
+        assert_eq!(halted.integrity, IntegrityState::HaltedLatched);
+        assert!(store
+            .clear_halt(ID, 1_800_000_004)
+            .expect("local reviewed clear"));
+        assert_eq!(
+            store
+                .snapshot(&allowlist())
+                .expect("cleared snapshot")
+                .iter()
+                .find(|row| row.store_id == ID)
+                .expect("active")
+                .integrity,
+            IntegrityState::Ok
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn future_timestamps_and_backward_wall_steps_unverify_healthy_stores() {
+        let (path, mut store) = open_store("future-and-backward");
+        for id in [ID, OTHER_ID] {
+            store
+                .accept(
+                    &policy(id, false),
+                    CheckpointLivenessStatus::Ok,
+                    observation(1_800_000_100, 100),
+                    ArrivalClass::Current,
+                )
+                .expect("healthy heartbeat");
+        }
+        store
+            .conn
+            .execute(
+                "UPDATE liveness_current SET last_receipt_unix = 1800000101 WHERE store_id = ?1",
+                [ID],
+            )
+            .expect("future persisted receipt");
+        let anchors = [ID, OTHER_ID]
+            .into_iter()
+            .map(|id| {
+                (
+                    id.to_string(),
+                    RuntimeDeadlineAnchors {
+                        last_committed_receipt: Some(Duration::from_secs(100)),
+                        awaiting_first_deadline: None,
+                        unverified_deadline: None,
+                    },
+                )
+            })
+            .collect();
+        let newly_unverified = store
+            .evaluate(
+                &allowlist(),
+                observation(1_800_000_100, 101),
+                observation(1_800_000_100, 100),
+                &anchors,
+            )
+            .expect("future timestamp evaluation");
+        assert_eq!(newly_unverified, vec![ID.to_string()]);
+        let after_future = store.snapshot(&allowlist()).expect("future snapshot");
+        assert_eq!(
+            after_future
+                .iter()
+                .find(|row| row.store_id == ID)
+                .expect("future store")
+                .communication,
+            CommunicationState::Unverified
+        );
+        assert_eq!(
+            after_future
+                .iter()
+                .find(|row| row.store_id == OTHER_ID)
+                .expect("independent store")
+                .communication,
+            CommunicationState::Healthy
+        );
+        assert_eq!(transition_count(&store, ID), 2);
+        assert_eq!(transition_count(&store, OTHER_ID), 1);
+
+        store
+            .accept(
+                &policy(ID, false),
+                CheckpointLivenessStatus::Ok,
+                observation(1_800_000_100, 102),
+                ArrivalClass::Current,
+            )
+            .expect("recover future-timestamp store");
+        let mut backward_anchors = anchors;
+        backward_anchors.insert(
+            ID.to_string(),
+            RuntimeDeadlineAnchors {
+                last_committed_receipt: Some(Duration::from_secs(102)),
+                awaiting_first_deadline: None,
+                unverified_deadline: None,
+            },
+        );
+        let newly_unverified = store
+            .evaluate(
+                &allowlist(),
+                observation(1_800_000_000, 102),
+                observation(1_800_000_100, 101),
+                &backward_anchors,
+            )
+            .expect("backward wall-step evaluation");
+        assert_eq!(newly_unverified, vec![ID.to_string(), OTHER_ID.to_string()]);
+        assert!(store
+            .snapshot(&allowlist())
+            .expect("backward snapshot")
+            .iter()
+            .filter(|row| !row.retired)
+            .all(|row| row.communication == CommunicationState::Unverified));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn storage_failures_fail_closed_and_databases_stay_separate() {
         let (db_path, mut store) = open_store("failures");
         store

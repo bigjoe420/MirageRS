@@ -220,6 +220,8 @@ fn check_liveness_rejects_invalid_duplicate_and_excess_store_ids() {
 
 #[test]
 fn check_liveness_rejects_unreachable_timeout_and_incomplete_responses() {
+    // This loopback refusal simulates an external poller losing its endpoint. It does not prove
+    // physical witness-host-death detection; that still requires the human two-host check.
     let dir = TempDir::new("unreachable");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("closed port");
     let addr = listener.local_addr().expect("address");

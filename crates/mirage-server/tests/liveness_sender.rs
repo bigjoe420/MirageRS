@@ -253,6 +253,20 @@ fn session_pair(dir: &TempDir) -> (Session, Session) {
     (observed, control)
 }
 
+#[test]
+fn idle_unchanged_cycles_stay_healthy_without_new_urgent_notifications() {
+    let health = health();
+    let mut urgent = health.subscribe_urgent();
+    health.note_cycle(CheckpointStep::Unchanged { head_rowid: 7 });
+    let initial_revision = *urgent.borrow_and_update();
+    for head_rowid in 7..20 {
+        health.note_cycle(CheckpointStep::Unchanged { head_rowid });
+        assert_eq!(health.status(), CheckpointLivenessStatus::Ok);
+    }
+    assert_eq!(*urgent.borrow(), initial_revision);
+    assert!(!urgent.has_changed().expect("health watch remains open"));
+}
+
 #[tokio::test]
 async fn heartbeat_shape_identity_and_urgent_recovery_and_halt_use_real_time() {
     let dir = TempDir::new("wire");

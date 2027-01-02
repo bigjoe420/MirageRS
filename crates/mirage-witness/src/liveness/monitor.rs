@@ -632,10 +632,11 @@ mod tests {
                 .status,
             413
         );
-        assert!(decoded_status(&monitor)
-            .stores
-            .iter()
-            .all(|store| store.last_receipt_unix.is_none()));
+        assert!(decoded_status(&monitor).stores.iter().all(|store| {
+            store.last_receipt_unix.is_none()
+                && !store.halt_latch_pending
+                && store.integrity == IntegrityState::Ok
+        }));
     }
 
     #[test]
@@ -749,6 +750,86 @@ mod tests {
             store_status(&monitor, ID).last_receipt_unix,
             Some(1_800_000_005)
         );
+    }
+
+    #[test]
+    fn startup_deadline_remainders_expire_overdue_rows_and_cap_backward_steps() {
+        let before_deadline = Observation {
+            wall_unix: 189,
+            monotonic: Duration::from_secs(7),
+        };
+        assert_eq!(
+            remaining_deadline(Some(100), 90, before_deadline),
+            Some(Duration::from_secs(8))
+        );
+        let exact = Observation {
+            wall_unix: 190,
+            ..before_deadline
+        };
+        assert_eq!(
+            remaining_deadline(Some(100), 90, exact),
+            Some(Duration::from_secs(7))
+        );
+        let overdue = Observation {
+            wall_unix: 191,
+            ..exact
+        };
+        assert_eq!(
+            remaining_deadline(Some(100), 90, overdue),
+            Some(Duration::from_secs(7))
+        );
+        let backward_step = Observation {
+            wall_unix: 0,
+            ..exact
+        };
+        assert_eq!(
+            remaining_deadline(Some(100), 90, backward_step),
+            Some(Duration::from_secs(97))
+        );
+    }
+
+    #[test]
+    fn rejected_newer_failure_does_not_suppress_an_older_in_flight_commit() {
+        let (_path, monitor, _clock) = new_monitor("rejected-newer");
+        let older = auth(&monitor, TOKEN, ID, "ok", 1).expect("older in-flight heartbeat");
+        let newer = auth(&monitor, TOKEN, ID, "failing", 2).expect("newer failure");
+        monitor
+            .inner
+            .lock()
+            .expect("inner")
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_newer_heartbeat BEFORE UPDATE ON liveness_current
+                 WHEN OLD.store_id = '0123456789abcdef0123456789abcdef'
+                 BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+            )
+            .expect("failure trigger");
+        assert_eq!(monitor.persist_heartbeat(newer).status, 503);
+        assert!(store_status(&monitor, ID).failing_report_pending);
+        assert!(store_status(&monitor, ID).persistence_fault);
+        monitor
+            .inner
+            .lock()
+            .expect("inner")
+            .conn
+            .execute_batch("DROP TRIGGER reject_newer_heartbeat")
+            .expect("drop failure trigger");
+
+        assert_eq!(monitor.persist_heartbeat(older).status, 200);
+        let after_older = store_status(&monitor, ID);
+        assert_eq!(after_older.communication, CommunicationState::Healthy);
+        assert_eq!(after_older.last_receipt_unix, Some(1_800_000_001));
+        assert!(after_older.failing_report_pending);
+        assert!(after_older.persistence_fault);
+        assert!(!after_older.healthy());
+
+        let retried = auth(&monitor, TOKEN, ID, "failing", 2).expect("retried failure");
+        assert_eq!(monitor.persist_heartbeat(retried).status, 200);
+        let resolved = store_status(&monitor, ID);
+        assert_eq!(resolved.integrity, IntegrityState::Failing);
+        assert_eq!(resolved.last_receipt_unix, Some(1_800_000_002));
+        assert!(!resolved.failing_report_pending);
+        assert!(!resolved.persistence_fault);
     }
 
     #[test]
@@ -932,6 +1013,16 @@ mod tests {
         assert!(store_status(&monitor, ID).persistence_fault);
         assert!(decoded_status(&monitor).persistence_fault);
         assert!(!store_status(&monitor, OTHER_ID).persistence_fault);
+        let other = auth(&monitor, OTHER_TOKEN, OTHER_ID, "ok", 3).expect("other store");
+        assert_eq!(monitor.persist_heartbeat(other).status, 200);
+        assert_eq!(
+            store_status(&monitor, OTHER_ID).communication,
+            CommunicationState::Healthy
+        );
+        assert!(!store_status(&monitor, OTHER_ID).persistence_fault);
+        assert!(store_status(&monitor, ID).persistence_fault);
+        assert!(store_status(&monitor, ID).halt_latch_pending);
+        assert!(decoded_status(&monitor).persistence_fault);
         monitor
             .inner
             .lock()
