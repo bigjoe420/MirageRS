@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::liveness::{CheckpointExitGuard, CheckpointHealth};
 
 use mirage_core::checkpoint::{
     checkpoint_digest_hex, genesis_checkpoint_digest, validate_checkpoint_transition,
@@ -36,6 +39,24 @@ pub struct CheckpointConfig {
     pub root_pub_hex: String,
     pub interval_secs: u64,
     pub min_epoch: u64,
+    pub liveness: Option<LivenessConfig>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct LivenessConfig {
+    pub heartbeat_url: Url,
+    pub heartbeat_token: String,
+    pub interval_secs: u64,
+}
+
+impl fmt::Debug for LivenessConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LivenessConfig")
+            .field("heartbeat_url", &self.heartbeat_url)
+            .field("heartbeat_token", &"<redacted>")
+            .field("interval_secs", &self.interval_secs)
+            .finish()
+    }
 }
 
 impl fmt::Debug for CheckpointConfig {
@@ -47,6 +68,7 @@ impl fmt::Debug for CheckpointConfig {
             .field("root_pub_hex", &self.root_pub_hex)
             .field("interval_secs", &self.interval_secs)
             .field("min_epoch", &self.min_epoch)
+            .field("liveness", &self.liveness)
             .finish()
     }
 }
@@ -102,6 +124,46 @@ fn approved_push_url(raw: &str, allowed_raw: Option<&str>) -> Result<Url, String
     Ok(url)
 }
 
+fn parse_heartbeat_url(raw: &str) -> Result<Url, String> {
+    let url = Url::parse(raw)
+        .map_err(|_| "MIRAGE_WITNESS_LIVENESS_URL is not a valid URL".to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/v1/heartbeat"
+        || url.host().is_none()
+        || url.port_or_known_default().is_none()
+    {
+        return Err("MIRAGE_WITNESS_LIVENESS_URL must be a full /v1/heartbeat URL without credentials, query, or fragment".to_string());
+    }
+    Ok(url)
+}
+
+fn approved_heartbeat_url(
+    raw: &str,
+    allowed_raw: Option<&str>,
+    push_url: &Url,
+) -> Result<Url, String> {
+    let url = parse_heartbeat_url(raw)?;
+    if url.port_or_known_default() == push_url.port_or_known_default() {
+        return Err("liveness heartbeat and checkpoint push must use separate ports".to_string());
+    }
+    if is_literal_loopback(&url) {
+        return Ok(url);
+    }
+    let allowed = allowed_raw.ok_or_else(|| {
+        "non-loopback MIRAGE_WITNESS_LIVENESS_URL requires an exact MIRAGE_WITNESS_LIVENESS_ALLOWED_URL exception".to_string()
+    })?;
+    if url != parse_heartbeat_url(allowed)? {
+        return Err(
+            "MIRAGE_WITNESS_LIVENESS_URL does not exactly match its allowed URL".to_string(),
+        );
+    }
+    Ok(url)
+}
+
 fn valid_lower_hex_32(value: &str) -> bool {
     value.len() == 64
         && value
@@ -120,13 +182,18 @@ impl CheckpointConfig {
                 }
             }
         }
-        Self::parse_config(
+        Self::parse_config_with_liveness(
             read("MIRAGE_CHECKPOINT_INTERVAL_SECS")?.as_deref(),
             read("MIRAGE_WITNESS_URL")?.as_deref(),
             read("MIRAGE_WITNESS_ALLOWED_URL")?.as_deref(),
             read("MIRAGE_WITNESS_PUSH_TOKEN")?.as_deref(),
             read("MIRAGE_WITNESS_ROOT_PUB")?.as_deref(),
             read("MIRAGE_WITNESS_MIN_EPOCH")?.as_deref(),
+            read("MIRAGE_WITNESS_LIVENESS_ENABLED")?.as_deref(),
+            read("MIRAGE_WITNESS_LIVENESS_URL")?.as_deref(),
+            read("MIRAGE_WITNESS_LIVENESS_ALLOWED_URL")?.as_deref(),
+            read("MIRAGE_WITNESS_LIVENESS_INTERVAL_SECS")?.as_deref(),
+            read("MIRAGE_WITNESS_LIVENESS_TOKEN")?.as_deref(),
         )
     }
 
@@ -138,6 +205,53 @@ impl CheckpointConfig {
         root_pub_raw: Option<&str>,
         min_epoch_raw: Option<&str>,
     ) -> Result<Option<Self>, String> {
+        Self::parse_config_with_liveness(
+            interval_raw,
+            url_raw,
+            allowed_raw,
+            token_raw,
+            root_pub_raw,
+            min_epoch_raw,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_config_with_liveness(
+        interval_raw: Option<&str>,
+        url_raw: Option<&str>,
+        allowed_raw: Option<&str>,
+        token_raw: Option<&str>,
+        root_pub_raw: Option<&str>,
+        min_epoch_raw: Option<&str>,
+        enabled_raw: Option<&str>,
+        heartbeat_url_raw: Option<&str>,
+        heartbeat_allowed_url_raw: Option<&str>,
+        heartbeat_interval_raw: Option<&str>,
+        heartbeat_token_raw: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let enabled = match enabled_raw {
+            None | Some("0") => false,
+            Some("1") => true,
+            Some(_) => return Err("MIRAGE_WITNESS_LIVENESS_ENABLED must be 0 or 1".to_string()),
+        };
+        let any_liveness_setting = heartbeat_url_raw.is_some()
+            || heartbeat_allowed_url_raw.is_some()
+            || heartbeat_interval_raw.is_some()
+            || heartbeat_token_raw.is_some();
+        if !enabled && any_liveness_setting && enabled_raw != Some("0") {
+            return Err("partial liveness configuration requires explicit enablement".to_string());
+        }
+        if !enabled && any_liveness_setting && enabled_raw == Some("0") {
+            return Err("disabled liveness cannot retain partial configuration".to_string());
+        }
+        if enabled && interval_raw.is_none_or(|raw| raw.trim() == "0") {
+            return Err("liveness requires an enabled checkpoint interval".to_string());
+        }
         let Some(interval_raw) = interval_raw.map(str::trim) else {
             return Ok(None);
         };
@@ -185,6 +299,43 @@ impl CheckpointConfig {
                     "MIRAGE_WITNESS_MIN_EPOCH must be an integer in 1..=i64::MAX".to_string()
                 })?,
         };
+        let liveness = if enabled {
+            let heartbeat_url = approved_heartbeat_url(
+                heartbeat_url_raw.ok_or_else(|| {
+                    "MIRAGE_WITNESS_LIVENESS_URL is required when liveness is enabled".to_string()
+                })?,
+                heartbeat_allowed_url_raw,
+                &push_url,
+            )?;
+            let heartbeat_token = heartbeat_token_raw.ok_or_else(|| {
+                "MIRAGE_WITNESS_LIVENESS_TOKEN is required when liveness is enabled".to_string()
+            })?;
+            if heartbeat_token.len() < 32
+                || !heartbeat_token.bytes().all(|byte| byte.is_ascii_graphic())
+            {
+                return Err("MIRAGE_WITNESS_LIVENESS_TOKEN must be at least 32 ASCII graphic non-whitespace characters".to_string());
+            }
+            if heartbeat_token == push_token {
+                return Err("liveness heartbeat and checkpoint push tokens must differ".to_string());
+            }
+            let interval_secs = match heartbeat_interval_raw {
+                None => 30,
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|interval| (5..=300).contains(interval))
+                    .ok_or_else(|| {
+                        "MIRAGE_WITNESS_LIVENESS_INTERVAL_SECS must be in 5..=300".to_string()
+                    })?,
+            };
+            Some(LivenessConfig {
+                heartbeat_url,
+                heartbeat_token: heartbeat_token.to_string(),
+                interval_secs,
+            })
+        } else {
+            None
+        };
         let mut head_url = push_url.clone();
         head_url.set_path("/v1/head");
         head_url.set_query(None);
@@ -196,6 +347,7 @@ impl CheckpointConfig {
             root_pub_hex,
             interval_secs,
             min_epoch,
+            liveness,
         }))
     }
 
@@ -531,13 +683,18 @@ pub async fn run_checkpoint_scheduler(
     db_path: PathBuf,
     limits: StoreLimits,
 ) {
-    let store = match EventStore::open_with_limits(&db_path, limits) {
-        Ok(store) => store,
-        Err(e) => {
-            eprintln!("mirage-server: checkpoint task could not open its store handle: {e}");
-            return;
-        }
-    };
+    let health = Arc::new(CheckpointHealth::new(config.interval_secs));
+    run_checkpoint_scheduler_observed(config, db_path, limits, health).await;
+}
+
+/// Checkpoint worker with process-local health shared with the heartbeat task.
+pub async fn run_checkpoint_scheduler_observed(
+    config: CheckpointConfig,
+    db_path: PathBuf,
+    limits: StoreLimits,
+    health: Arc<CheckpointHealth>,
+) {
+    let _exit_guard = CheckpointExitGuard::new(Arc::clone(&health));
     let mut worker = match CheckpointWorker::new(config) {
         Ok(worker) => worker,
         Err(e) => {
@@ -545,6 +702,27 @@ pub async fn run_checkpoint_scheduler(
             return;
         }
     };
+
+    let mut retry = tokio::time::interval(Duration::from_secs(5));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_open_log = None;
+    let store = loop {
+        retry.tick().await;
+        match EventStore::open_with_limits(&db_path, limits) {
+            Ok(store) => break store,
+            Err(_) => {
+                let should_log = last_open_log
+                    .is_none_or(|logged_at: Instant| logged_at.elapsed() >= FAILURE_LOG_INTERVAL);
+                if should_log {
+                    eprintln!(
+                        "mirage-server: checkpoint task could not open its store handle; retrying"
+                    );
+                    last_open_log = Some(Instant::now());
+                }
+            }
+        }
+    };
+
     let period = Duration::from_secs(worker.config.interval_secs);
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -552,9 +730,11 @@ pub async fn run_checkpoint_scheduler(
         ticker.tick().await;
         match store.checkpoint_snapshot() {
             Ok(snapshot) => {
-                let _ = worker.step(snapshot, &db_path).await;
+                let step = worker.step(snapshot, &db_path).await;
+                health.note_cycle(step);
             }
             Err(e) => {
+                health.note_snapshot_failure();
                 eprintln!("mirage-server: checkpoint local snapshot failed: {e}");
             }
         }
@@ -724,6 +904,133 @@ mod tests {
             Some(TOKEN),
             Some("ABCD"),
             None,
+        )
+        .is_err());
+    }
+
+    fn parse_liveness(
+        checkpoint_interval: Option<&str>,
+        enabled: Option<&str>,
+        heartbeat_url: Option<&str>,
+        allowed_url: Option<&str>,
+        heartbeat_interval: Option<&str>,
+        heartbeat_token: Option<&str>,
+    ) -> Result<Option<CheckpointConfig>, String> {
+        CheckpointConfig::parse_config_with_liveness(
+            checkpoint_interval,
+            Some("http://127.0.0.1:9787/v1/checkpoints"),
+            None,
+            Some(TOKEN),
+            Some(&"a".repeat(64)),
+            None,
+            enabled,
+            heartbeat_url,
+            allowed_url,
+            heartbeat_interval,
+            heartbeat_token,
+        )
+    }
+
+    #[test]
+    fn liveness_configuration_is_strict_and_redacted() {
+        let heartbeat_token = "heartbeat-heartbeat-heartbeat-0123456789";
+        let config = parse_liveness(
+            Some("30"),
+            Some("1"),
+            Some("http://127.0.0.1:9788/v1/heartbeat"),
+            None,
+            None,
+            Some(heartbeat_token),
+        )
+        .expect("valid liveness")
+        .expect("checkpoint enabled");
+        let liveness = config.liveness.as_ref().expect("liveness enabled");
+        assert_eq!(liveness.interval_secs, 30);
+        let debug = format!("{config:?} {liveness:?}");
+        assert!(!debug.contains(TOKEN));
+        assert!(!debug.contains(heartbeat_token));
+
+        let explicitly_disabled = parse_liveness(Some("30"), Some("0"), None, None, None, None)
+            .expect("explicitly disabled liveness")
+            .expect("checkpoint remains enabled");
+        assert_eq!(explicitly_disabled.liveness, None);
+
+        for invalid in [
+            (None, Some("1")),
+            (Some("0"), Some("1")),
+            (Some("30"), Some("yes")),
+            (Some("30"), None),
+        ] {
+            assert!(parse_liveness(
+                invalid.0,
+                invalid.1,
+                Some("http://127.0.0.1:9788/v1/heartbeat"),
+                None,
+                None,
+                Some(heartbeat_token),
+            )
+            .is_err());
+        }
+        for bad in ["4", "301", "0", "-1", "5.5", "abc"] {
+            assert!(parse_liveness(
+                Some("30"),
+                Some("1"),
+                Some("http://127.0.0.1:9788/v1/heartbeat"),
+                None,
+                Some(bad),
+                Some(heartbeat_token),
+            )
+            .is_err());
+        }
+        assert!(parse_liveness(
+            Some("30"),
+            Some("1"),
+            Some("http://127.0.0.1:9787/v1/heartbeat"),
+            None,
+            None,
+            Some(heartbeat_token),
+        )
+        .is_err());
+        assert!(parse_liveness(
+            Some("30"),
+            Some("1"),
+            Some("http://127.0.0.1:9788/v1/heartbeat"),
+            None,
+            None,
+            Some(TOKEN),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn liveness_remote_url_requires_exact_exception() {
+        let heartbeat_token = "heartbeat-heartbeat-heartbeat-0123456789";
+        let remote = "https://witness.example:9443/v1/heartbeat";
+        assert!(parse_liveness(
+            Some("30"),
+            Some("1"),
+            Some(remote),
+            None,
+            None,
+            Some(heartbeat_token),
+        )
+        .is_err());
+        assert!(parse_liveness(
+            Some("30"),
+            Some("1"),
+            Some(remote),
+            Some(remote),
+            None,
+            Some(heartbeat_token),
+        )
+        .is_ok());
+        assert!(parse_liveness(
+            Some("30"),
+            Some("1"),
+            Some(remote),
+            Some("https://other.example:9443/v1/heartbeat"),
+            None,
+            Some(heartbeat_token),
         )
         .is_err());
     }

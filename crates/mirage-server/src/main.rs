@@ -12,7 +12,10 @@ use std::sync::Arc;
 use mirage_core::persona::{PersonaFile, MAX_PERSONA_BYTES};
 use mirage_core::store::{EventStore, StoreLimits};
 use mirage_llm::LlmConfig;
-use mirage_server::checkpoint::{run_checkpoint_scheduler, CheckpointConfig};
+use mirage_server::checkpoint::{
+    run_checkpoint_scheduler, run_checkpoint_scheduler_observed, CheckpointConfig,
+};
+use mirage_server::liveness::CheckpointHealth;
 use mirage_server::session::Session;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -29,6 +32,19 @@ fn parse_transport(arg: Option<&String>) -> Result<Transport, String> {
             "unknown transport '{other}'. Valid options: stdio (default), http."
         )),
     }
+}
+
+fn validate_checkpoint_transport(
+    transport: Transport,
+    config: Option<&CheckpointConfig>,
+) -> Result<(), String> {
+    if transport == Transport::Stdio && config.is_some_and(|config| config.liveness.is_some()) {
+        return Err(
+            "checkpoint liveness requires the HTTP transport; stdio process exit is normal"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn default_db_path() -> PathBuf {
@@ -205,6 +221,10 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(error) = validate_checkpoint_transport(transport, checkpoint_cfg.as_ref()) {
+        eprintln!("mirage-server: {error}");
+        return ExitCode::from(2);
+    }
 
     match transport {
         Transport::Stdio => run_stdio(persona, &seed, store_limits, llm, checkpoint_cfg).await,
@@ -276,8 +296,19 @@ async fn run_http(
         return ExitCode::from(2);
     }
     let db_path = db_path();
-    let _checkpoint_task = checkpoint_cfg
-        .map(|cfg| tokio::spawn(run_checkpoint_scheduler(cfg, db_path.clone(), limits)));
+    let _checkpoint_task = checkpoint_cfg.map(|cfg| {
+        if cfg.liveness.is_some() {
+            let health = Arc::new(CheckpointHealth::new(cfg.interval_secs));
+            tokio::spawn(run_checkpoint_scheduler_observed(
+                cfg,
+                db_path.clone(),
+                limits,
+                health,
+            ))
+        } else {
+            tokio::spawn(run_checkpoint_scheduler(cfg, db_path.clone(), limits))
+        }
+    });
     let factory: mirage_server::http::StoreFactory = Arc::new(move || {
         EventStore::open_with_limits(&db_path, limits)
             .map_err(|e| format!("cannot open the event log: {e}"))
@@ -349,6 +380,28 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::path::Path;
+
+    #[test]
+    fn liveness_rejects_stdio_and_accepts_http_before_task_startup() {
+        let config = CheckpointConfig::parse_config_with_liveness(
+            Some("30"),
+            Some("http://127.0.0.1:9787/v1/checkpoints"),
+            None,
+            Some("checkpoint-token-0123456789abcdef-0123456789"),
+            Some(&"a".repeat(64)),
+            None,
+            Some("1"),
+            Some("http://127.0.0.1:9788/v1/heartbeat"),
+            None,
+            None,
+            Some("heartbeat-token-0123456789abcdef-0123456789"),
+        )
+        .expect("valid configuration")
+        .expect("enabled");
+        assert!(validate_checkpoint_transport(Transport::Stdio, Some(&config)).is_err());
+        assert!(validate_checkpoint_transport(Transport::Http, Some(&config)).is_ok());
+        assert!(validate_checkpoint_transport(Transport::Stdio, None).is_ok());
+    }
 
     #[test]
     fn non_loopback_model_endpoint_requires_explicit_allowance() {

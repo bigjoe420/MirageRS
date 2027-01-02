@@ -7,5 +7,6 @@
 pub mod bypass;
 pub mod checkpoint;
 pub mod http;
+pub mod liveness;
 pub mod rpc;
 pub mod session;
