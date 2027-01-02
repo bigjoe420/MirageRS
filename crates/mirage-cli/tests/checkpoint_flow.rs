@@ -2096,3 +2096,721 @@ mod audit_policy_regression {
         assert_eq!(directory_snapshot(&evidence_dir), before);
     }
 }
+
+mod operator_runbook {
+    use super::*;
+
+    const RECOVERY_PUSH_TOKEN: &str = "cli-e2e-recovery-token-0123456789abcdef";
+
+    fn run_ok(args: Vec<String>) -> Output {
+        let output = run_cli_owned(args);
+        assert!(
+            output.status.success(),
+            "command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn load_keys(dir: &Path) -> OnlineSigningKeys {
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("online-keys.json")).expect("online key JSON"),
+        )
+        .expect("parse online keys");
+        OnlineSigningKeys::from_seeds(
+            &hex_decode(value["ed25519_seed"].as_str().expect("Ed25519 seed")),
+            &hex_decode(value["ml_dsa_65_seed"].as_str().expect("ML-DSA seed")),
+        )
+        .expect("load online signing keys")
+    }
+
+    fn load_cert(path: &Path) -> SignedRootCert {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("certificate JSON"))
+            .expect("parse certificate")
+    }
+
+    fn issue_cert(root: &Path, pubs: &Path, out: &Path, epoch: u64, rotate: bool) {
+        let mut args = vec![
+            "checkpoint-cert-issue".to_string(),
+            "--root-sk".to_string(),
+            root.join("root-secret.hex").display().to_string(),
+            "--online-pubs".to_string(),
+            pubs.join("online-pubs.json").display().to_string(),
+            "--out".to_string(),
+            out.display().to_string(),
+            "--epoch".to_string(),
+            epoch.to_string(),
+        ];
+        if rotate {
+            args.push("--rotate".to_string());
+        }
+        run_ok(args);
+    }
+
+    async fn start_witness(
+        db: &Path,
+        keys: OnlineSigningKeys,
+        cert: SignedRootCert,
+        push_token: &str,
+        root_pub: &str,
+        min_epoch: u64,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let state = WitnessState::open(db, keys, cert, push_token, root_pub, min_epoch)
+            .expect("start runbook witness");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind runbook witness");
+        let url = format!("http://{}", listener.local_addr().expect("witness address"));
+        let task = tokio::spawn(serve_listener(listener, Arc::new(state)));
+        (url, task)
+    }
+
+    async fn stop_witness(task: tokio::task::JoinHandle<()>) {
+        task.abort();
+        let _ = task.await;
+    }
+
+    fn worker(url: &str, root_pub: &str, min_epoch: u64, push_token: &str) -> CheckpointWorker {
+        let floor = min_epoch.to_string();
+        let config = CheckpointConfig::parse_config(
+            Some("5"),
+            Some(&format!("{url}/v1/checkpoints")),
+            None,
+            Some(push_token),
+            Some(root_pub),
+            Some(&floor),
+        )
+        .expect("runbook worker config")
+        .expect("enabled runbook worker");
+        CheckpointWorker::new(config).expect("runbook worker")
+    }
+
+    async fn export_pages(url: &str, store_id: &str, limit: usize) -> Vec<SignedCheckpoint> {
+        assert!(limit > 0, "page limit must be positive");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("runbook audit client");
+        let mut out = Vec::new();
+        let mut after_seq = 0;
+        loop {
+            let response = client
+                .get(format!("{url}/v1/checkpoints"))
+                .query(&[
+                    ("store_id", store_id),
+                    ("after_seq", after_seq.to_string().as_str()),
+                    ("limit", limit.to_string().as_str()),
+                ])
+                .send()
+                .await
+                .expect("runbook export response");
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let page: Vec<SignedCheckpoint> = response.json().await.expect("runbook export JSON");
+            assert!(page.len() <= limit, "witness exceeded requested page limit");
+            if page.is_empty() {
+                break;
+            }
+            for envelope in page {
+                assert_eq!(envelope.checkpoint.store_id, store_id);
+                assert_eq!(envelope.checkpoint.checkpoint_seq, after_seq + 1);
+                after_seq = envelope.checkpoint.checkpoint_seq;
+                out.push(envelope);
+            }
+        }
+        out
+    }
+
+    fn write_export(path: &Path, envelopes: &[SignedCheckpoint]) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .expect("create-new export");
+        serde_json::to_writer_pretty(file, envelopes).expect("write export JSON");
+    }
+
+    fn audit(db: &Path, root_pub: &str, export: &Path, min_epoch: u64) -> Output {
+        run_cli_owned(vec![
+            "verify-witness".to_string(),
+            "--db".to_string(),
+            db.display().to_string(),
+            "--root-pub".to_string(),
+            root_pub.to_string(),
+            "--export".to_string(),
+            export.display().to_string(),
+            "--min-epoch".to_string(),
+            min_epoch.to_string(),
+        ])
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn planned_rotation_restore_and_floor_cutover() {
+        let dir = TempDir::new();
+        let root_dir = dir.path("root");
+        run_ok(vec![
+            "checkpoint-keygen".to_string(),
+            "--out-dir".to_string(),
+            root_dir.display().to_string(),
+            "--days".to_string(),
+            "30".to_string(),
+        ]);
+        let root_pub = std::fs::read_to_string(root_dir.join("root-pub.hex"))
+            .expect("root public key")
+            .trim()
+            .to_string();
+        let initial_cert = load_cert(&root_dir.join("root-cert.json"));
+        let witness_db = dir.path("witness.db");
+        let (old_url, old_task) = start_witness(
+            &witness_db,
+            load_keys(&root_dir),
+            initial_cert.clone(),
+            PUSH_TOKEN,
+            &root_pub,
+            1,
+        )
+        .await;
+
+        let decoy_db = dir.path("decoy.db");
+        let mut store = EventStore::open(&decoy_db).expect("open planned decoy");
+        let store_id = store
+            .checkpoint_snapshot()
+            .expect("planned store identity")
+            .store_id;
+        store
+            .append(
+                "planned-runbook",
+                EventKind::ToolCalled,
+                json!({"tool": "read_runbook", "n": 0}),
+            )
+            .expect("append initial planned row");
+        let mut initial_worker = worker(&old_url, &root_pub, 1, PUSH_TOKEN);
+        assert!(matches!(
+            initial_worker
+                .step(
+                    store.checkpoint_snapshot().expect("initial snapshot"),
+                    &decoy_db
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 1,
+                head_rowid: 1,
+            }
+        ));
+        stop_witness(old_task).await;
+
+        let renewed_cert_path = dir.path("renewed.json");
+        issue_cert(&root_dir, &root_dir, &renewed_cert_path, 1, false);
+        let renewed_cert = load_cert(&renewed_cert_path);
+        let (renewed_url, renewed_task) = start_witness(
+            &witness_db,
+            load_keys(&root_dir),
+            renewed_cert.clone(),
+            PUSH_TOKEN,
+            &root_pub,
+            1,
+        )
+        .await;
+        store
+            .append(
+                "planned-runbook",
+                EventKind::ToolCalled,
+                json!({"tool": "read_runbook", "n": 1}),
+            )
+            .expect("append renewal row");
+        let mut renewed_worker = worker(&renewed_url, &root_pub, 1, PUSH_TOKEN);
+        assert!(matches!(
+            renewed_worker
+                .step(
+                    store.checkpoint_snapshot().expect("renewal snapshot"),
+                    &decoy_db
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 2,
+                head_rowid: 2,
+            }
+        ));
+        let renewed_envelopes = export_pages(&renewed_url, &store_id, 1).await;
+        assert_eq!(renewed_envelopes.len(), 2);
+        assert_eq!(renewed_envelopes[1].root_cert, renewed_cert);
+        assert_eq!(renewed_envelopes[1].root_cert.cert.key_epoch, 1);
+        assert_eq!(
+            renewed_envelopes[1].root_cert.cert.ed25519_pub,
+            initial_cert.cert.ed25519_pub
+        );
+        assert_eq!(
+            renewed_envelopes[1].root_cert.cert.ml_dsa_65_pub,
+            initial_cert.cert.ml_dsa_65_pub
+        );
+        stop_witness(renewed_task).await;
+
+        drop(store);
+        let backup_decoy_db = dir.path("pre-rotation-decoy-backup.db");
+        std::fs::copy(&decoy_db, &backup_decoy_db).expect("preserve pre-rotation decoy");
+        let mut store = EventStore::open(&decoy_db).expect("reopen planned decoy");
+        let backup_db = dir.path("pre-rotation-backup.db");
+        std::fs::copy(&witness_db, &backup_db).expect("preserve pre-rotation ledger");
+        let backup_before = std::fs::read(&backup_db).expect("backup bytes before restore");
+
+        let next_keys = dir.path("next-keys");
+        run_ok(vec![
+            "checkpoint-online-keygen".to_string(),
+            "--out-dir".to_string(),
+            next_keys.display().to_string(),
+        ]);
+        let rotated_cert_path = dir.path("epoch2.json");
+        issue_cert(&root_dir, &next_keys, &rotated_cert_path, 2, true);
+        let rotated_cert = load_cert(&rotated_cert_path);
+
+        let (_no_receipt_url, no_receipt_task) = start_witness(
+            &witness_db,
+            load_keys(&next_keys),
+            rotated_cert.clone(),
+            PUSH_TOKEN,
+            &root_pub,
+            1,
+        )
+        .await;
+        stop_witness(no_receipt_task).await;
+        let old_restart = WitnessState::open(
+            &witness_db,
+            load_keys(&root_dir),
+            initial_cert.clone(),
+            PUSH_TOKEN,
+            &root_pub,
+            1,
+        );
+        let old_restart_error = match old_restart {
+            Err(error) => error,
+            Ok(_) => panic!("old signer restarted after epoch-2 startup"),
+        };
+        assert!(
+            old_restart_error.contains("epoch_regression"),
+            "unexpected old-signer failure: {old_restart_error}"
+        );
+
+        let (rotated_url, rotated_task) = start_witness(
+            &witness_db,
+            load_keys(&next_keys),
+            rotated_cert.clone(),
+            PUSH_TOKEN,
+            &root_pub,
+            1,
+        )
+        .await;
+        store
+            .append(
+                "planned-runbook",
+                EventKind::ToolCalled,
+                json!({"tool": "read_runbook", "n": 2}),
+            )
+            .expect("append rotated row");
+        let mut rotated_worker = worker(&rotated_url, &root_pub, 1, PUSH_TOKEN);
+        assert!(matches!(
+            rotated_worker
+                .step(
+                    store.checkpoint_snapshot().expect("rotated snapshot"),
+                    &decoy_db
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 3,
+                head_rowid: 3,
+            }
+        ));
+        stop_witness(rotated_task).await;
+
+        let (floor_url, floor_task) = start_witness(
+            &witness_db,
+            load_keys(&next_keys),
+            rotated_cert.clone(),
+            PUSH_TOKEN,
+            &root_pub,
+            2,
+        )
+        .await;
+        let mut floor_worker = worker(&floor_url, &root_pub, 2, PUSH_TOKEN);
+        assert_eq!(
+            floor_worker
+                .step(
+                    store.checkpoint_snapshot().expect("floor snapshot"),
+                    &decoy_db
+                )
+                .await,
+            CheckpointStep::Unchanged { head_rowid: 3 }
+        );
+        let envelopes = export_pages(&floor_url, &store_id, 1).await;
+        assert_eq!(envelopes.len(), 3);
+        let independent_tip = envelopes.last().expect("rotated head").clone();
+        assert_eq!(independent_tip.checkpoint.checkpoint_seq, 3);
+        assert_eq!(independent_tip.root_cert.cert.key_epoch, 2);
+        assert_eq!(
+            independent_tip.root_cert.cert.ed25519_pub,
+            rotated_cert.cert.ed25519_pub
+        );
+        assert_eq!(
+            independent_tip.root_cert.cert.ml_dsa_65_pub,
+            rotated_cert.cert.ml_dsa_65_pub
+        );
+        stop_witness(floor_task).await;
+        drop(store);
+
+        let mixed_export = dir.path("mixed-history.json");
+        write_export(&mixed_export, &envelopes);
+        let expected_digest =
+            mirage_core::checkpoint::checkpoint_digest_hex(&independent_tip.checkpoint)
+                .expect("expected digest");
+        let mixed_audit = audit(&decoy_db, &root_pub, &mixed_export, 1);
+        assert!(mixed_audit.status.success());
+        assert!(String::from_utf8_lossy(&mixed_audit.stdout)
+            .contains(&format!("final_checkpoint_digest={expected_digest}")));
+        let raised_floor = audit(&decoy_db, &root_pub, &mixed_export, 2);
+        assert!(!raised_floor.status.success());
+        assert!(String::from_utf8_lossy(&raised_floor.stderr).contains("epoch_below_minimum"));
+        assert!(!String::from_utf8_lossy(&raised_floor.stdout).contains("verify-witness: PASS"));
+
+        let old_cert_restore_db = dir.path("restored-old-cert.db");
+        std::fs::copy(&backup_db, &old_cert_restore_db).expect("copy backup for old-cert test");
+        let old_cert_restore = WitnessState::open(
+            &old_cert_restore_db,
+            load_keys(&root_dir),
+            initial_cert,
+            PUSH_TOKEN,
+            &root_pub,
+            2,
+        );
+        let old_cert_error = match old_cert_restore {
+            Err(error) => error,
+            Ok(_) => panic!("restored state bypassed external floor"),
+        };
+        assert!(
+            old_cert_error.contains("epoch_below_minimum"),
+            "restore test did not exercise the preserved backup: {old_cert_error}"
+        );
+
+        let restored_db = dir.path("restored-behind.db");
+        std::fs::copy(&backup_db, &restored_db).expect("copy backup for isolated tip comparison");
+        let (restored_url, restored_task) = start_witness(
+            &restored_db,
+            load_keys(&next_keys),
+            rotated_cert.clone(),
+            PUSH_TOKEN,
+            &root_pub,
+            2,
+        )
+        .await;
+        let restored_before_reconnect = export_pages(&restored_url, &store_id, 1).await;
+        assert_eq!(restored_before_reconnect.len(), 2);
+        let restored_tip = restored_before_reconnect
+            .last()
+            .expect("restored tip")
+            .clone();
+        assert_eq!(restored_tip.checkpoint.store_id, store_id);
+        assert!(
+            restored_tip.checkpoint.checkpoint_seq < independent_tip.checkpoint.checkpoint_seq,
+            "drill must reject the behind restored tip before reconnecting a decoy"
+        );
+
+        // Negative control only: a disposable restarted decoy proves why the
+        // independent-tip gate is mandatory. Operators must not reconnect one.
+        let restored_decoy_db = dir.path("restored-decoy-negative-control.db");
+        std::fs::copy(&backup_decoy_db, &restored_decoy_db).expect("copy pre-rotation decoy");
+        let mut restored_store = EventStore::open(&restored_decoy_db).expect("open restored decoy");
+        restored_store
+            .append(
+                "planned-runbook",
+                EventKind::ToolCalled,
+                json!({"tool": "unsafe_restored_ledger_negative_control", "n": 2}),
+            )
+            .expect("append negative-control row");
+        // Keep the restarted decoy at floor 1 until its head is new-epoch.
+        let mut restarted_worker = worker(&restored_url, &root_pub, 1, PUSH_TOKEN);
+        assert!(matches!(
+            restarted_worker
+                .step(
+                    restored_store
+                        .checkpoint_snapshot()
+                        .expect("restored decoy snapshot"),
+                    &restored_decoy_db,
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 3,
+                head_rowid: 3,
+            }
+        ));
+        let forked_history = export_pages(&restored_url, &store_id, 1).await;
+        assert_eq!(forked_history.len(), 3);
+        let fork_digest = mirage_core::checkpoint::checkpoint_digest_hex(
+            &forked_history.last().expect("forked head").checkpoint,
+        )
+        .expect("fork digest");
+        assert_ne!(fork_digest, expected_digest);
+        stop_witness(restored_task).await;
+        drop(restored_store);
+
+        let replacement_witness_db = dir.path("replacement-after-rejected-restore.db");
+        let (replacement_url, replacement_task) = start_witness(
+            &replacement_witness_db,
+            load_keys(&next_keys),
+            rotated_cert,
+            PUSH_TOKEN,
+            &root_pub,
+            2,
+        )
+        .await;
+        let replacement_decoy_db = dir.path("replacement-after-rejected-restore-decoy.db");
+        let mut replacement_store =
+            EventStore::open(&replacement_decoy_db).expect("open replacement decoy");
+        let replacement_store_id = replacement_store
+            .checkpoint_snapshot()
+            .expect("replacement store identity")
+            .store_id;
+        assert_ne!(replacement_store_id, store_id);
+        replacement_store
+            .append(
+                "planned-runbook",
+                EventKind::ToolCalled,
+                json!({"tool": "fresh_store_after_rejected_restore", "n": 0}),
+            )
+            .expect("append replacement row");
+        let mut replacement_worker = worker(&replacement_url, &root_pub, 2, PUSH_TOKEN);
+        assert!(matches!(
+            replacement_worker
+                .step(
+                    replacement_store
+                        .checkpoint_snapshot()
+                        .expect("replacement snapshot"),
+                    &replacement_decoy_db,
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 1,
+                head_rowid: 1,
+            }
+        ));
+        assert_eq!(
+            export_pages(&replacement_url, &replacement_store_id, 1)
+                .await
+                .len(),
+            1
+        );
+        stop_witness(replacement_task).await;
+        drop(replacement_store);
+        assert_eq!(
+            std::fs::read(&backup_db).expect("preserved backup after restore tests"),
+            backup_before
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compromise_anchor_new_store_and_evidence_preservation() {
+        let dir = TempDir::new();
+        let root_dir = dir.path("root");
+        run_ok(vec![
+            "checkpoint-keygen".to_string(),
+            "--out-dir".to_string(),
+            root_dir.display().to_string(),
+            "--days".to_string(),
+            "30".to_string(),
+        ]);
+        let root_pub = std::fs::read_to_string(root_dir.join("root-pub.hex"))
+            .expect("root public key")
+            .trim()
+            .to_string();
+        let initial_cert = load_cert(&root_dir.join("root-cert.json"));
+        let old_witness_db = dir.path("old-witness.db");
+        let (old_url, old_task) = start_witness(
+            &old_witness_db,
+            load_keys(&root_dir),
+            initial_cert,
+            PUSH_TOKEN,
+            &root_pub,
+            1,
+        )
+        .await;
+        let old_decoy_db = dir.path("old-decoy.db");
+        let mut old_store = EventStore::open(&old_decoy_db).expect("open old decoy");
+        let old_store_id = old_store
+            .checkpoint_snapshot()
+            .expect("old store identity")
+            .store_id;
+        old_store
+            .append(
+                "compromise-runbook",
+                EventKind::ToolCalled,
+                json!({"tool": "read_runbook", "n": 0}),
+            )
+            .expect("append anchor row");
+        let mut old_worker = worker(&old_url, &root_pub, 1, PUSH_TOKEN);
+        assert!(matches!(
+            old_worker
+                .step(
+                    old_store.checkpoint_snapshot().expect("anchor snapshot"),
+                    &old_decoy_db,
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 1,
+                head_rowid: 1,
+            }
+        ));
+
+        let retained_history = export_pages(&old_url, &old_store_id, 1).await;
+        assert_eq!(retained_history.len(), 1);
+        let retained_anchor = retained_history[0].clone();
+        let anchor_seq = retained_anchor.checkpoint.checkpoint_seq;
+        let anchor_digest =
+            mirage_core::checkpoint::checkpoint_digest_hex(&retained_anchor.checkpoint)
+                .expect("anchor digest");
+        old_store
+            .append(
+                "compromise-runbook",
+                EventKind::ToolCalled,
+                json!({"tool": "read_runbook", "n": 1}),
+            )
+            .expect("append post-anchor row");
+        assert!(matches!(
+            old_worker
+                .step(
+                    old_store
+                        .checkpoint_snapshot()
+                        .expect("post-anchor snapshot"),
+                    &old_decoy_db,
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 2,
+                head_rowid: 2,
+            }
+        ));
+        let full_old = export_pages(&old_url, &old_store_id, 1).await;
+        assert_eq!(full_old.len(), 2);
+        let prefix: Vec<SignedCheckpoint> = full_old
+            .iter()
+            .filter(|envelope| envelope.checkpoint.checkpoint_seq <= anchor_seq)
+            .cloned()
+            .collect();
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix.last(), Some(&retained_anchor));
+        assert_eq!(
+            prefix.last().expect("prefix tip").checkpoint.checkpoint_seq,
+            anchor_seq
+        );
+        stop_witness(old_task).await;
+        drop(old_store);
+
+        let evidence_dir = dir.path("evidence");
+        std::fs::create_dir(&evidence_dir).expect("create compromise evidence");
+        std::fs::copy(&old_decoy_db, evidence_dir.join("old-decoy.db"))
+            .expect("preserve old decoy database");
+        std::fs::copy(&old_witness_db, evidence_dir.join("old-witness.db"))
+            .expect("preserve old witness ledger");
+        write_export(&evidence_dir.join("old-prefix.json"), &prefix);
+        write_export(&evidence_dir.join("old-full.json"), &full_old);
+        std::fs::write(
+            evidence_dir.join("anchor.json"),
+            serde_json::to_vec_pretty(&json!({
+                "store_id": old_store_id.clone(),
+                "checkpoint_seq": anchor_seq,
+                "final_checkpoint_digest": anchor_digest.clone(),
+                "minimum_epoch": 2,
+            }))
+            .expect("anchor record JSON"),
+        )
+        .expect("write independent anchor record");
+        let evidence_before = directory_snapshot(&evidence_dir);
+
+        assert_ne!(PUSH_TOKEN, RECOVERY_PUSH_TOKEN);
+        assert!(RECOVERY_PUSH_TOKEN.len() >= 32);
+        assert!(RECOVERY_PUSH_TOKEN.bytes().all(|b| b.is_ascii_graphic()));
+        let new_keys = dir.path("new-keys");
+        run_ok(vec![
+            "checkpoint-online-keygen".to_string(),
+            "--out-dir".to_string(),
+            new_keys.display().to_string(),
+        ]);
+        let new_cert_path = dir.path("new-epoch2.json");
+        issue_cert(&root_dir, &new_keys, &new_cert_path, 2, true);
+        let new_witness_db = dir.path("new-witness.db");
+        let (new_url, new_task) = start_witness(
+            &new_witness_db,
+            load_keys(&new_keys),
+            load_cert(&new_cert_path),
+            RECOVERY_PUSH_TOKEN,
+            &root_pub,
+            2,
+        )
+        .await;
+        let new_decoy_db = dir.path("new-decoy.db");
+        let mut new_store = EventStore::open(&new_decoy_db).expect("open new decoy");
+        let new_store_id = new_store
+            .checkpoint_snapshot()
+            .expect("new store identity")
+            .store_id;
+        assert_ne!(old_store_id, new_store_id);
+        new_store
+            .append(
+                "compromise-runbook",
+                EventKind::ToolCalled,
+                json!({"tool": "read_runbook", "n": 0}),
+            )
+            .expect("append new-store row");
+        let mut new_worker = worker(&new_url, &root_pub, 2, RECOVERY_PUSH_TOKEN);
+        assert!(matches!(
+            new_worker
+                .step(
+                    new_store.checkpoint_snapshot().expect("new store snapshot"),
+                    &new_decoy_db,
+                )
+                .await,
+            CheckpointStep::Witnessed {
+                checkpoint_seq: 1,
+                head_rowid: 1,
+            }
+        ));
+        let new_envelopes = export_pages(&new_url, &new_store_id, 1).await;
+        assert_eq!(new_envelopes.len(), 1);
+        stop_witness(new_task).await;
+        drop(new_store);
+
+        let new_export = dir.path("new-store.json");
+        write_export(&new_export, &new_envelopes);
+        let new_audit = audit(&new_decoy_db, &root_pub, &new_export, 2);
+        assert!(
+            new_audit.status.success(),
+            "new-store audit failed: {}",
+            String::from_utf8_lossy(&new_audit.stderr)
+        );
+        let prefix_audit = audit(
+            &evidence_dir.join("old-decoy.db"),
+            &root_pub,
+            &evidence_dir.join("old-prefix.json"),
+            1,
+        );
+        assert!(prefix_audit.status.success());
+        let prefix_stdout = String::from_utf8_lossy(&prefix_audit.stdout);
+        assert!(prefix_stdout.contains(&format!("through checkpoint_seq {anchor_seq}")));
+        assert!(prefix_stdout.contains(&format!("final_checkpoint_digest={anchor_digest}")));
+        let old_full_audit = audit(
+            &evidence_dir.join("old-decoy.db"),
+            &root_pub,
+            &evidence_dir.join("old-full.json"),
+            1,
+        );
+        assert!(old_full_audit.status.success());
+        let old_full_raised_floor = audit(
+            &evidence_dir.join("old-decoy.db"),
+            &root_pub,
+            &evidence_dir.join("old-full.json"),
+            2,
+        );
+        assert!(!old_full_raised_floor.status.success());
+        assert!(
+            String::from_utf8_lossy(&old_full_raised_floor.stderr).contains("epoch_below_minimum")
+        );
+        assert!(!String::from_utf8_lossy(&old_full_raised_floor.stdout)
+            .contains("verify-witness: PASS"));
+        assert_eq!(directory_snapshot(&evidence_dir), evidence_before);
+    }
+}
