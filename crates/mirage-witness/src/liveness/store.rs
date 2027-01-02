@@ -80,7 +80,7 @@ struct StoredRow {
 }
 
 pub struct LivenessStore {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 fn communication_name(value: CommunicationState) -> &'static str {
@@ -531,6 +531,20 @@ impl LivenessStore {
             .commit()
             .map_err(|error| format!("commit halt clear: {error}"))?;
         Ok(true)
+    }
+
+    pub(crate) fn persisted_wall_anchors(
+        &self,
+        store_id: &str,
+    ) -> Result<(Option<i64>, Option<i64>), String> {
+        self.conn
+            .query_row(
+                "SELECT awaiting_first_since_unix, unverified_since_unix
+                 FROM liveness_current WHERE store_id = ?1",
+                [store_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| format!("read persisted liveness deadlines: {error}"))
     }
 
     pub fn snapshot(&self, allowlist: &Allowlist) -> Result<Vec<LivenessStoreStatus>, String> {
