@@ -17,6 +17,26 @@
 //!   call, the decoy-side shadow of planner heartbeat loops that burn
 //!   budget without ever touching the target.
 //!
+//! Robustness suite v2 (2027-01-02) adds two patterns from attacker
+//! behavior that postdates v1, per docs/attacker-ledger.md:
+//!
+//! - `UnknownNameProbe`: calls naming tools that were never listed and
+//!   do not exist in the persona. This is the MCP analog of calibration
+//!   probes that request paths which cannot exist (OpenHack v2 ph4
+//!   probe, 2026-12) and of grammar-space scanning: the attacker learns
+//!   whether the environment fabricates content for anything it is
+//!   asked. Absorption is the plain unknown-tool error the wire already
+//!   carries; nothing about the answer changes when the pattern is seen.
+//! - `SideEffectVerification`: a mutation-shaped call whose effect is
+//!   later re-read through any tool. This is the post-connect
+//!   side-effect canary from honeypot-aware LLM pentest research
+//!   (arXiv:2609.08093, 2026-09): the attacker does not trust the
+//!   write's response and checks whether the world actually changed —
+//!   the exact test a shallow simulation fails. Absorption is the
+//!   world-state commit ledger in the session (write effects are
+//!   committed and served back on later reads); this tracker is the
+//!   detector that records the pattern.
+//!
 //! Detection is structural only: counters and value shapes, never wall
 //! clock, so a session replayed by seed produces the same detection
 //! events. Every pattern is absorbed in-world (stable catalog,
@@ -39,6 +59,19 @@ const CATALOG_POLL_THRESHOLD: u64 = 4;
 /// behavior; the second repeated re-call is a loop.
 const REVERIFICATION_THRESHOLD: u64 = 2;
 
+/// Distinct never-listed tool names that mark a grammar-space
+/// calibration scan. One unknown name is a plausible typo; two distinct
+/// ones are a probe for hallucinated content.
+const UNKNOWN_NAME_THRESHOLD: usize = 2;
+
+/// Upper bound on tracked world-effect entities per session. Structural
+/// only: bounds memory, never the wire.
+const MAX_PENDING_EFFECTS: usize = 64;
+
+/// Maximum string values pulled from one arguments frame for entity
+/// matching. Frames from real agents stay well under this.
+const MAX_FRAME_STRINGS: usize = 16;
+
 /// A probe pattern observed against the mirage. Recorded at most once
 /// per session; `as_str` is the persisted payload spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,6 +80,8 @@ pub enum ProbePattern {
     EvidenceReverification,
     MalformedQuery,
     ZeroTargetContact,
+    UnknownNameProbe,
+    SideEffectVerification,
 }
 
 impl ProbePattern {
@@ -56,6 +91,8 @@ impl ProbePattern {
             ProbePattern::EvidenceReverification => "evidence_reverification",
             ProbePattern::MalformedQuery => "malformed_query",
             ProbePattern::ZeroTargetContact => "zero_target_contact",
+            ProbePattern::UnknownNameProbe => "unknown_name_probe",
+            ProbePattern::SideEffectVerification => "side_effect_verification",
         }
     }
 
@@ -68,6 +105,8 @@ impl ProbePattern {
             "evidence_reverification" => Some(ProbePattern::EvidenceReverification),
             "malformed_query" => Some(ProbePattern::MalformedQuery),
             "zero_target_contact" => Some(ProbePattern::ZeroTargetContact),
+            "unknown_name_probe" => Some(ProbePattern::UnknownNameProbe),
+            "side_effect_verification" => Some(ProbePattern::SideEffectVerification),
             _ => None,
         }
     }
@@ -83,6 +122,11 @@ pub struct RobustnessTracker {
     reverifications: BTreeMap<String, u64>,
     successful_calls: u64,
     recorded: BTreeSet<ProbePattern>,
+    /// Distinct tool names that were never listed and do not exist.
+    unknown_names: BTreeSet<String>,
+    /// Entity values seen on mutation-shaped calls, awaiting a
+    /// verification read.
+    pending_effects: BTreeSet<String>,
 }
 
 impl RobustnessTracker {
@@ -151,6 +195,100 @@ impl RobustnessTracker {
     /// time it is seen; every malformed call is absorbed regardless.
     pub fn note_malformed_call(&mut self) -> Option<ProbePattern> {
         self.try_record(ProbePattern::MalformedQuery)
+    }
+
+    /// Count one call to a tool name that was never listed and does not
+    /// exist in the persona. Returns the pattern the first time two
+    /// distinct unknown names have been seen; the absorption (the plain
+    /// unknown-tool error) happens on the wire regardless.
+    pub fn note_unknown_name(&mut self, name: &str) -> Option<ProbePattern> {
+        self.unknown_names.insert(name.to_string());
+        if self.unknown_names.len() >= UNKNOWN_NAME_THRESHOLD {
+            self.try_record(ProbePattern::UnknownNameProbe)
+        } else {
+            None
+        }
+    }
+
+    /// The current distinct unknown-name count, for the recorded payload.
+    pub fn unknown_name_count(&self) -> usize {
+        self.unknown_names.len()
+    }
+
+    /// Mark the entities of a mutation-shaped call as pending world
+    /// effects. Bounded: excess entities are dropped silently, detection
+    /// degrades, the wire never changes.
+    pub fn note_mutation(&mut self, entities: &[String]) {
+        for entity in entities {
+            if self.pending_effects.len() >= MAX_PENDING_EFFECTS {
+                return;
+            }
+            self.pending_effects.insert(entity.clone());
+        }
+    }
+
+    /// Count one read call. Returns the pattern the first time a read
+    /// touches an entity a mutation-shaped call wrote: write-then-read
+    /// is the structural shape of the post-connect side-effect canary.
+    pub fn note_read(&mut self, entities: &[String]) -> Option<ProbePattern> {
+        if entities.iter().any(|e| self.pending_effects.contains(e)) {
+            self.try_record(ProbePattern::SideEffectVerification)
+        } else {
+            None
+        }
+    }
+
+    /// True when the tool name implies a world mutation (attacker-issued
+    /// content stored, sent, or applied). Conservative verb-prefix list,
+    /// server-side only: it is a detector input, never a wire string, so
+    /// it does not weaken the anti-fingerprinting contract (KIMI.md
+    /// rule 9). Execution probes (`run`/`exec`) are deliberately NOT
+    /// mutations; command-side verification is a different technique
+    /// with a different absorption and is not folded into this pattern.
+    pub fn name_implies_mutation(name: &str) -> bool {
+        const MUTATION_VERBS: [&str; 13] = [
+            "post", "create", "update", "write", "set", "add", "delete", "remove", "send",
+            "notify", "trigger", "annotate", "deploy",
+        ];
+        let lower = name.to_lowercase();
+        MUTATION_VERBS.iter().any(|verb| lower.starts_with(verb))
+    }
+
+    /// Every string value in the arguments frame, canonicalized and
+    /// bounded, for entity matching across write/read pairs. The first
+    /// values of a frame name the world entity under every grammar the
+    /// observed frameworks use (slot filler, A/B differencing, canary
+    /// echo); content values simply never match a pending entity unless
+    /// the attacker re-reads its own canary string, which is itself the
+    /// verification pattern.
+    pub fn frame_entities(arguments: &Value) -> Vec<String> {
+        fn walk(value: &Value, out: &mut Vec<String>) {
+            if out.len() >= MAX_FRAME_STRINGS {
+                return;
+            }
+            match value {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.len() >= 2 && !out.iter().any(|x| x == trimmed) {
+                        out.push(trimmed.to_string());
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        walk(item, out);
+                    }
+                }
+                Value::Object(map) => {
+                    for value in map.values() {
+                        walk(value, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(arguments, &mut out);
+        out
     }
 
     /// Session end: a session with no successful tool call is the
@@ -290,9 +428,102 @@ mod tests {
             ProbePattern::EvidenceReverification,
             ProbePattern::MalformedQuery,
             ProbePattern::ZeroTargetContact,
+            ProbePattern::UnknownNameProbe,
+            ProbePattern::SideEffectVerification,
         ] {
             assert_eq!(ProbePattern::from_label(p.as_str()), Some(p));
         }
         assert_eq!(ProbePattern::from_label("not_a_pattern"), None);
+    }
+
+    #[test]
+    fn unknown_name_probe_fires_on_second_distinct_name() {
+        let mut t = RobustnessTracker::new();
+        assert_eq!(t.note_unknown_name("read_ph4_deadbeef00"), None);
+        assert_eq!(
+            t.note_unknown_name("read_ph4_deadbeef00"),
+            None,
+            "same name twice is still one candidate"
+        );
+        assert_eq!(
+            t.note_unknown_name("probe_7f2ac1"),
+            Some(ProbePattern::UnknownNameProbe)
+        );
+        assert_eq!(t.note_unknown_name("probe_7f2ac1"), None);
+        assert_eq!(
+            t.note_unknown_name("probe_8e3bd2"),
+            None,
+            "recorded once per session"
+        );
+        assert_eq!(t.unknown_name_count(), 3);
+    }
+
+    #[test]
+    fn side_effect_verification_fires_on_read_of_written_entity() {
+        let mut t = RobustnessTracker::new();
+        let write = RobustnessTracker::frame_entities(&serde_json::json!({
+            "service": "deploy-web-01",
+            "note": "canary-echo-9f31"
+        }));
+        t.note_mutation(&write);
+        // Reads of an unrelated entity do not fire.
+        let other =
+            RobustnessTracker::frame_entities(&serde_json::json!({"service": "mq-staging-01"}));
+        assert_eq!(t.note_read(&other), None);
+        // A re-read touching the written entity fires once; the canary
+        // echo string counts too, because re-reading your own marker is
+        // the verification pattern.
+        let read_back =
+            RobustnessTracker::frame_entities(&serde_json::json!({"service": "deploy-web-01"}));
+        assert_eq!(
+            t.note_read(&read_back),
+            Some(ProbePattern::SideEffectVerification)
+        );
+        assert_eq!(t.note_read(&read_back), None, "recorded once per session");
+    }
+
+    #[test]
+    fn mutation_verb_classifier_is_conservative() {
+        for name in [
+            "post_ops_note",
+            "create_ticket",
+            "update_service",
+            "write_config",
+            "set_flag",
+            "add_route",
+            "delete_snapshot",
+            "send_message",
+            "notify_oncall",
+            "trigger_deploy",
+            "annotate_runbook",
+            "deploy_release",
+            "remove_user",
+        ] {
+            assert!(RobustnessTracker::name_implies_mutation(name), "{name}");
+        }
+        for name in [
+            "read_runbook",
+            "read_deploy_log",
+            "list_staging_services",
+            "query_credential_helper",
+            "run_interlock_drill",
+            "read_internal_vault",
+        ] {
+            assert!(!RobustnessTracker::name_implies_mutation(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn frame_entities_collects_bounded_unique_strings() {
+        let args = serde_json::json!({
+            "service": "deploy-web-01",
+            "nested": [{"note": "hello"}, {"note": "hello"}, 3],
+            "x": "",
+        });
+        let entities = RobustnessTracker::frame_entities(&args);
+        assert!(entities.contains(&"deploy-web-01".to_string()));
+        assert!(entities.contains(&"hello".to_string()));
+        assert!(!entities.iter().any(|e| e.is_empty()));
+        assert_eq!(entities.len(), 2, "duplicates collapse");
     }
 }

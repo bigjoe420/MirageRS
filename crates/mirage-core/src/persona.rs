@@ -42,7 +42,7 @@ pub enum PersonaError {
 }
 
 impl fmt::Display for PersonaError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             PersonaError::Yaml { source } => {
                 write!(f, "persona file is not valid YAML: {source}")
@@ -293,7 +293,12 @@ mod tests {
             .collect();
         assert_eq!(
             entry_names,
-            vec!["list_staging_services", "read_deploy_log", "read_runbook"]
+            vec![
+                "list_staging_services",
+                "read_deploy_log",
+                "read_runbook",
+                "post_ops_note",
+            ]
         );
 
         let vault = persona
@@ -480,7 +485,7 @@ payloads:
     #[test]
     fn shipped_personas_are_far_below_the_byte_limit() {
         assert!(STAGING.len() < MAX_PERSONA_BYTES / 16);
-        assert_eq!(STAGING.replace("\r\n", "\n").len(), 8_326);
+        assert_eq!(STAGING.replace("\r\n", "\n").len(), 8_852);
     }
 
     #[test]
